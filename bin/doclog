@@ -1,0 +1,1544 @@
+#!/usr/bin/env python3
+"""doclog - who/what/why/where/when catalogue of everything added under ~/Documents.
+
+Zero third-party dependencies: Python 3 stdlib + SQLite (WAL + FTS5).
+See README.md next to this file (../README.md) for the full manual.
+"""
+import argparse, base64, csv, ctypes, datetime as dt, fnmatch, grp, json, os, pwd, re
+import shlex, sqlite3, stat as st, subprocess, sys, time
+
+VERSION = "1.0.0"
+DEFAULT_ROOT = os.path.expanduser("~/Documents")
+DEFAULT_DB = os.path.expanduser("~/.local/share/doclog/doclog.db")
+BASELINE_NOTE = "Baseline import of existing ~/Documents"
+
+NOISY_DIRS = {
+    "node_modules", ".venv", "venv", "__pycache__", "target", "build", "dist", ".cache",
+    ".cargo", ".rustup", "vendor", ".tox", ".mypy_cache", ".pytest_cache", ".gradle",
+    ".next", ".nuxt", ".npm", ".yarn", ".thumbnails", "CVS", ".svn", ".hg", "__MACOSX",
+    ".Trashes", "lost+found", ".ipynb_checkpoints", ".terraform", "site-packages", ".git",
+}
+NOISY_GLOBS = [".Trash*"]
+JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", ".directory", ".nautilus-metafile.xml", ".localized"}
+JUNK_GLOBS = ["._*", "*.swp", "*.swo", "*~", "*.tmp", ".#*"]
+VCS_MARKERS = [".git", ".hg", ".svn"]
+
+EXT_DESC = {
+    "pdf": "PDF document", "txt": "text file", "md": "Markdown document", "doc": "Word document",
+    "docx": "Word document", "xls": "Excel spreadsheet", "xlsx": "Excel spreadsheet",
+    "ods": "spreadsheet", "odt": "text document", "csv": "CSV data", "json": "JSON data",
+    "jpg": "JPEG image", "jpeg": "JPEG image", "png": "PNG image", "gif": "GIF image",
+    "svg": "SVG image", "bmp": "bitmap image", "tif": "TIFF image", "tiff": "TIFF image",
+    "mp3": "MP3 audio", "wav": "WAV audio", "flac": "FLAC audio", "mp4": "MP4 video",
+    "mkv": "MKV video", "avi": "AVI video", "mov": "QuickTime video", "zip": "ZIP archive",
+    "gz": "gzip archive", "tgz": "tar.gz archive", "tar": "tar archive", "7z": "7-Zip archive",
+    "rar": "RAR archive", "iso": "disc image", "img": "disk image", "bin": "binary file",
+    "py": "Python source", "rs": "Rust source", "c": "C source", "h": "C header", "cpp": "C++ source",
+    "js": "JavaScript source", "ts": "TypeScript source", "sh": "shell script", "html": "HTML page",
+    "htm": "HTML page", "xml": "XML data", "kml": "KML map data", "gpx": "GPX track", "dcm": "DICOM object",
+    "stl": "3D model (STL)", "gcode": "G-code", "kicad_pcb": "KiCad PCB", "kicad_sch": "KiCad schematic",
+    "log": "log file", "yaml": "YAML config", "yml": "YAML config", "toml": "TOML config",
+    "conf": "config file", "cfg": "config file", "ini": "config file", "deb": "Debian package",
+    "exe": "Windows executable", "dll": "Windows library", "apk": "Android package",
+    "ino": "Arduino sketch", "hex": "firmware hex", "elf": "ELF binary", "rpm": "RPM package",
+}
+
+TIME_FIELDS = ["when_added", "first_seen", "last_seen", "removed_at", "annotated_at",
+               "birthtime", "mtime", "ctime", "atime"]
+DATE_FIELD_MAP = {"added": "when_added", "birthtime": "birthtime", "created": "birthtime",
+                  "mtime": "mtime", "modified": "mtime", "ctime": "ctime", "atime": "atime",
+                  "seen": "first_seen"}
+SORT_MAP = {"added": "when_added", "birthtime": "birthtime", "mtime": "mtime", "ctime": "ctime",
+            "atime": "atime", "size": "size_bytes", "disk": "disk_bytes", "path": "path",
+            "name": "name", "id": "id", "seen": "first_seen"}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS entries (
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', ext TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'file',
+  vcs TEXT NOT NULL DEFAULT '', collapsed TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  who TEXT NOT NULL DEFAULT '', what TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+  who_src TEXT NOT NULL DEFAULT '', what_src TEXT NOT NULL DEFAULT '',
+  why_src TEXT NOT NULL DEFAULT '', origin_src TEXT NOT NULL DEFAULT '',
+  when_added REAL, when_src TEXT NOT NULL DEFAULT '',
+  first_seen REAL, last_seen REAL, removed_at REAL, last_scan INTEGER,
+  annotated_at REAL, added_by TEXT NOT NULL DEFAULT '',
+  inode INTEGER, nlink INTEGER, uid INTEGER, owner TEXT NOT NULL DEFAULT '',
+  gid INTEGER, group_name TEXT NOT NULL DEFAULT '',
+  mode INTEGER, mode_octal TEXT NOT NULL DEFAULT '', mode_sym TEXT NOT NULL DEFAULT '',
+  size_bytes INTEGER, disk_bytes INTEGER, blksize INTEGER,
+  birthtime REAL, mtime REAL, ctime REAL, atime REAL,
+  attrs INTEGER, dev TEXT NOT NULL DEFAULT '', zfs_dataset TEXT NOT NULL DEFAULT '',
+  xattrs_json TEXT NOT NULL DEFAULT '', link_target TEXT NOT NULL DEFAULT '',
+  git_json TEXT NOT NULL DEFAULT '', git_text TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_entries_status ON entries(status);
+CREATE INDEX IF NOT EXISTS ix_entries_added ON entries(when_added);
+CREATE INDEX IF NOT EXISTS ix_entries_mtime ON entries(mtime);
+CREATE INDEX IF NOT EXISTS ix_entries_birth ON entries(birthtime);
+CREATE INDEX IF NOT EXISTS ix_entries_size ON entries(size_bytes);
+CREATE INDEX IF NOT EXISTS ix_entries_kind ON entries(kind);
+CREATE INDEX IF NOT EXISTS ix_entries_who ON entries(who);
+CREATE INDEX IF NOT EXISTS ix_entries_ext ON entries(ext);
+CREATE INDEX IF NOT EXISTS ix_entries_parent ON entries(parent);
+CREATE INDEX IF NOT EXISTS ix_entries_scan ON entries(last_scan);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, actor TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL, entry_id INTEGER, path TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '', scan_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_events_entry ON events(entry_id);
+CREATE INDEX IF NOT EXISTS ix_events_ts ON events(ts);
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+  BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+  BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+CREATE TABLE IF NOT EXISTS scans (
+  id INTEGER PRIMARY KEY, started REAL NOT NULL, finished REAL, root TEXT NOT NULL,
+  baseline INTEGER NOT NULL DEFAULT 0, actor TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+  stats_json TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS zfs_pools (
+  pool TEXT PRIMARY KEY, health TEXT NOT NULL DEFAULT '', size INTEGER, allocated INTEGER, free INTEGER,
+  props_json TEXT NOT NULL DEFAULT '', captured_at REAL
+);
+CREATE TABLE IF NOT EXISTS zfs_datasets (
+  dataset TEXT PRIMARY KEY, pool TEXT NOT NULL DEFAULT '', mountpoint TEXT NOT NULL DEFAULT '',
+  type TEXT NOT NULL DEFAULT '', creation REAL, used INTEGER, available INTEGER, referenced INTEGER,
+  logicalused INTEGER, logicalreferenced INTEGER, compressratio REAL, compression TEXT NOT NULL DEFAULT '',
+  recordsize INTEGER, sync TEXT NOT NULL DEFAULT '', atime TEXT NOT NULL DEFAULT '',
+  xattr TEXT NOT NULL DEFAULT '', acltype TEXT NOT NULL DEFAULT '', copies INTEGER,
+  props_json TEXT NOT NULL DEFAULT '', captured_at REAL
+);
+CREATE TABLE IF NOT EXISTS zfs_snapshots (
+  name TEXT PRIMARY KEY, dataset TEXT NOT NULL, snap TEXT NOT NULL, creation REAL, used INTEGER,
+  referenced INTEGER, present INTEGER NOT NULL DEFAULT 1, captured_at REAL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+  path, who, what, why, origin, notes, git_text,
+  content='entries', content_rowid='id', tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
+  INSERT INTO entries_fts(rowid, path, who, what, why, origin, notes, git_text)
+  VALUES (new.id, new.path, new.who, new.what, new.why, new.origin, new.notes, new.git_text);
+END;
+CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, path, who, what, why, origin, notes, git_text)
+  VALUES ('delete', old.id, old.path, old.who, old.what, old.why, old.origin, old.notes, old.git_text);
+END;
+CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE OF path, who, what, why, origin, notes, git_text ON entries BEGIN
+  INSERT INTO entries_fts(entries_fts, rowid, path, who, what, why, origin, notes, git_text)
+  VALUES ('delete', old.id, old.path, old.who, old.what, old.why, old.origin, old.notes, old.git_text);
+  INSERT INTO entries_fts(rowid, path, who, what, why, origin, notes, git_text)
+  VALUES (new.id, new.path, new.who, new.what, new.why, new.origin, new.notes, new.git_text);
+END;
+"""
+
+
+class DoclogError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- small helpers
+def now():
+    return time.time()
+
+
+def actor_name(a=None):
+    v = getattr(a, "actor", None) if a is not None else None
+    return v or os.environ.get("DOCLOG_ACTOR") or os.environ.get("USER") or "unknown"
+
+
+def fmt_ts(ts, fmt="%Y-%m-%d %H:%M:%S"):
+    if ts is None:
+        return "-"
+    return dt.datetime.fromtimestamp(ts).strftime(fmt)
+
+
+def iso_ts(ts):
+    if ts is None:
+        return None
+    return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def hs(n):
+    if n is None:
+        return "-"
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T"):
+        if abs(n) < 1024 or u == "T":
+            return ("%d%s" % (n, u)) if u == "B" else ("%.1f%s" % (n, u))
+        n /= 1024.0
+
+
+def parse_size(s):
+    m = re.match(r"^\s*([0-9.]+)\s*([kmgt]?)i?b?\s*$", str(s), re.I)
+    if not m:
+        raise DoclogError("bad size: %r (use e.g. 500, 10K, 5M, 2G)" % s)
+    mult = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}[m.group(2).lower()]
+    return int(float(m.group(1)) * mult)
+
+
+def parse_when(s):
+    """Accept epoch, 'now', 'today', 'yesterday', relative (90s 15min 12h 7d 2w 3mo 1y), ISO date/datetime."""
+    if s is None or s == "":
+        return None
+    s = str(s).strip()
+    if s == "now":
+        return now()
+    if s in ("today", "yesterday"):
+        d = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        if s == "yesterday":
+            d -= dt.timedelta(days=1)
+        return d.timestamp()
+    m = re.match(r"^(\d+(?:\.\d+)?)(s|min|h|d|w|mo|y)$", s)
+    if m:
+        secs = {"s": 1, "min": 60, "h": 3600, "d": 86400, "w": 604800, "mo": 2592000, "y": 31536000}[m.group(2)]
+        return now() - float(m.group(1)) * secs
+    if re.match(r"^\d{9,11}(\.\d+)?$", s):
+        return float(s)
+    try:
+        d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        raise DoclogError("cannot parse date %r (use YYYY-MM-DD, ISO datetime, 7d, 2w, 3mo, today...)" % s)
+    return d.timestamp()
+
+
+def read_text(p, limit=65536):
+    try:
+        with open(p, "r", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- statx
+class _TS(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_int64), ("tv_nsec", ctypes.c_uint32), ("_pad", ctypes.c_int32)]
+
+
+class _Statx(ctypes.Structure):
+    _fields_ = [("mask", ctypes.c_uint32), ("blksize", ctypes.c_uint32), ("attributes", ctypes.c_uint64),
+                ("nlink", ctypes.c_uint32), ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32),
+                ("mode", ctypes.c_uint16), ("_p1", ctypes.c_uint16), ("ino", ctypes.c_uint64),
+                ("size", ctypes.c_uint64), ("blocks", ctypes.c_uint64), ("attributes_mask", ctypes.c_uint64),
+                ("atime", _TS), ("btime", _TS), ("ctime", _TS), ("mtime", _TS),
+                ("rdev_major", ctypes.c_uint32), ("rdev_minor", ctypes.c_uint32),
+                ("dev_major", ctypes.c_uint32), ("dev_minor", ctypes.c_uint32),
+                ("mnt_id", ctypes.c_uint64), ("_spare", ctypes.c_uint64 * 13)]
+
+
+assert ctypes.sizeof(_Statx) == 256
+_libc = None
+_have_statx = True
+try:
+    _libc = ctypes.CDLL(None, use_errno=True)
+    _statx_fn = _libc.statx
+    _statx_fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_Statx)]
+    _statx_fn.restype = ctypes.c_int
+except (OSError, AttributeError):
+    _have_statx = False
+STATX_MASK = 0xFFF  # BASIC_STATS | BTIME
+STATX_BTIME = 0x800
+AT_FDCWD = -100
+AT_SYMLINK_NOFOLLOW = 0x100
+AT_NO_AUTOMOUNT = 0x800
+
+
+def _ts(t):
+    return t.tv_sec + t.tv_nsec / 1e9
+
+
+def statx(path):
+    """lstat-style stat incl. birth time. Returns dict or None on error."""
+    global _have_statx
+    if _have_statx:
+        buf = _Statx()
+        rc = _statx_fn(AT_FDCWD, os.fsencode(path), AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT, STATX_MASK, ctypes.byref(buf))
+        if rc == 0:
+            return {"ino": buf.ino, "nlink": buf.nlink, "uid": buf.uid, "gid": buf.gid, "mode": buf.mode,
+                    "size": buf.size, "blocks": buf.blocks, "blksize": buf.blksize, "attrs": buf.attributes,
+                    "atime": _ts(buf.atime), "mtime": _ts(buf.mtime), "ctime": _ts(buf.ctime),
+                    "btime": _ts(buf.btime) if (buf.mask & STATX_BTIME) else None,
+                    "dev": "%d:%d" % (buf.dev_major, buf.dev_minor)}
+        err = ctypes.get_errno()
+        if err != 38:  # not ENOSYS
+            return None
+        _have_statx = False
+    try:
+        s = os.lstat(path)
+    except OSError:
+        return None
+    return {"ino": s.st_ino, "nlink": s.st_nlink, "uid": s.st_uid, "gid": s.st_gid, "mode": s.st_mode,
+            "size": s.st_size, "blocks": s.st_blocks, "blksize": s.st_blksize, "attrs": 0,
+            "atime": s.st_atime, "mtime": s.st_mtime, "ctime": s.st_ctime,
+            "btime": getattr(s, "st_birthtime", None),
+            "dev": "%d:%d" % (os.major(s.st_dev), os.minor(s.st_dev))}
+
+
+_user_cache, _group_cache = {}, {}
+
+
+def user_name(uid):
+    if uid not in _user_cache:
+        try:
+            _user_cache[uid] = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            _user_cache[uid] = str(uid)
+    return _user_cache[uid]
+
+
+def group_name(gid):
+    if gid not in _group_cache:
+        try:
+            _group_cache[gid] = grp.getgrgid(gid).gr_name
+        except KeyError:
+            _group_cache[gid] = str(gid)
+    return _group_cache[gid]
+
+
+def read_xattrs(path):
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except OSError:
+        return ""
+    if not names:
+        return ""
+    out = {}
+    for n in names:
+        try:
+            v = os.getxattr(path, n, follow_symlinks=False)
+        except OSError:
+            continue
+        try:
+            out[n] = v.decode("utf-8") if len(v) <= 4096 else "base64:" + base64.b64encode(v[:4096]).decode()
+        except UnicodeDecodeError:
+            out[n] = "base64:" + base64.b64encode(v[:4096]).decode()
+    return json.dumps(out, sort_keys=True) if out else ""
+
+
+def load_mountinfo():
+    """major:minor -> (fstype, source, mountpoint)"""
+    out = {}
+    txt = read_text("/proc/self/mountinfo", 4 << 20) or ""
+    for line in txt.splitlines():
+        parts = line.split(" ")
+        try:
+            sep = parts.index("-")
+        except ValueError:
+            continue
+        devno, mp = parts[2], parts[4].replace("\\040", " ")
+        fstype, source = parts[sep + 1], parts[sep + 2]
+        out.setdefault(devno, (fstype, source, mp))
+    return out
+
+
+# ---------------------------------------------------------------- git (no heavy descent)
+def _git_resolve(common, gitdir, ref):
+    for base in (common, gitdir):
+        t = read_text(os.path.join(base, ref), 200)
+        if t and re.match(r"^[0-9a-f]{40,64}", t.strip()):
+            return t.strip()[:64]
+    t = read_text(os.path.join(common, "packed-refs"), 8 << 20)
+    if t:
+        for ln in t.splitlines():
+            if ln.endswith(" " + ref):
+                return ln.split(" ")[0]
+    return None
+
+
+def git_light(p):
+    """Cheap read of .git (dir or file). Returns dict or None."""
+    g = os.path.join(p, ".git")
+    try:
+        s = os.lstat(g)
+    except OSError:
+        return None
+    info = {"vcs": "git", "kind": "repo"}
+    if st.S_ISDIR(s.st_mode):
+        gitdir = common = g
+    else:
+        txt = read_text(g, 4096) or ""
+        m = re.match(r"gitdir:\s*(.+)", txt.strip())
+        if not m:
+            return {"vcs": "git", "kind": "repo", "note": "unreadable .git file"}
+        gitdir = m.group(1).strip()
+        if not os.path.isabs(gitdir):
+            gitdir = os.path.normpath(os.path.join(p, gitdir))
+        common = gitdir
+        cd = read_text(os.path.join(gitdir, "commondir"), 1024)
+        if cd:
+            info["kind"] = "worktree"
+            common = os.path.normpath(os.path.join(gitdir, cd.strip()))
+            info["main_repo"] = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+        info["gitdir"] = gitdir
+    head = (read_text(os.path.join(gitdir, "HEAD"), 1024) or "").strip()
+    if head.startswith("ref:"):
+        ref = head[4:].strip()
+        info["branch"] = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        info["head"] = _git_resolve(common, gitdir, ref)
+    elif head:
+        info["branch"] = "(detached)"
+        info["head"] = head[:64]
+    cfg = read_text(os.path.join(common, "config"), 262144) or ""
+    remotes, sect = {}, None
+    for ln in cfg.splitlines():
+        ln = ln.strip()
+        m = re.match(r'^\[remote "([^"]+)"\]', ln)
+        if m:
+            sect = m.group(1)
+            continue
+        if ln.startswith("["):
+            sect = None
+            continue
+        m = re.match(r"^url\s*=\s*(.+)$", ln)
+        if m and sect and sect not in remotes:
+            remotes[sect] = m.group(1).strip()
+    if remotes:
+        info["remote"] = remotes.get("origin") or next(iter(remotes.values()))
+    return info
+
+
+def git_commit_info(p):
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    try:
+        r = subprocess.run(["git", "-c", "safe.directory=*", "-C", p, "log", "-1",
+                            "--format=%an%x1f%ae%x1f%aI%x1f%s%x1f%H"],
+                           capture_output=True, text=True, timeout=20, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if r.returncode != 0 or not r.stdout.strip():
+        return {}
+    f = r.stdout.strip().split("\x1f")
+    if len(f) < 5:
+        return {}
+    return {"last_author": f[0], "last_email": f[1], "last_date": f[2], "last_subject": f[3], "head": f[4]}
+
+
+def git_full(p, stored_json=""):
+    info = git_light(p)
+    if info is None:
+        return None
+    old = {}
+    try:
+        old = json.loads(stored_json) if stored_json else {}
+    except ValueError:
+        pass
+    if old.get("head") and info.get("head") == old.get("head") and old.get("last_subject") is not None:
+        for k in ("last_author", "last_email", "last_date", "last_subject"):
+            if k in old:
+                info[k] = old[k]
+    else:
+        info.update(git_commit_info(p))
+    if info.get("head"):
+        info["head_short"] = info["head"][:8]
+    return info
+
+
+def git_text(info):
+    if not info:
+        return ""
+    return " ".join(str(info.get(k, "")) for k in ("remote", "branch", "last_author", "last_subject", "main_repo") if info.get(k))
+
+
+def infer_fields(rel, kind, ext, info, link_target, xattrs_json, collapsed):
+    """Best-effort who/what/origin. Returns dict of inferred values."""
+    out = {"who": "", "what": "", "origin": ""}
+    if info:
+        rem = info.get("remote", "")
+        if kind == "worktree":
+            out["what"] = "git worktree of %s on branch %s" % (info.get("main_repo", "?"), info.get("branch", "?"))
+        else:
+            out["what"] = "git repository%s on branch %s" % ((" (%s)" % rem.rstrip("/").split("/")[-1]) if rem else "", info.get("branch", "?"))
+        out["who"] = info.get("last_author", "")
+        out["origin"] = rem
+    elif collapsed:
+        out["what"] = "folder (%s) - contents not itemised" % collapsed
+    elif kind == "symlink":
+        out["what"] = "symlink -> %s" % link_target
+    elif kind == "dir":
+        out["what"] = "folder"
+    elif kind == "file":
+        out["what"] = EXT_DESC.get(ext, ("%s file" % ext.upper()) if ext else "file")
+    else:
+        out["what"] = kind
+    if xattrs_json:
+        try:
+            xa = json.loads(xattrs_json)
+            out["origin"] = out["origin"] or xa.get("user.xdg.origin.url") or xa.get("user.xdg.referrer.url") or ""
+        except ValueError:
+            pass
+    return out
+
+
+# ---------------------------------------------------------------- database
+def db_path(a):
+    return getattr(a, "db", None) or os.environ.get("DOCLOG_DB") or DEFAULT_DB
+
+
+def root_path(a):
+    r = getattr(a, "root", None) or os.environ.get("DOCLOG_ROOT") or DEFAULT_ROOT
+    return os.path.abspath(os.path.expanduser(r))
+
+
+def open_db(a):
+    p = db_path(a)
+    d = os.path.dirname(os.path.abspath(p))
+    os.makedirs(d, exist_ok=True)
+    db = sqlite3.connect(p, timeout=5.0, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=5000")
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.executescript(SCHEMA)
+    db.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('schema','1')")
+    return db
+
+
+def add_event(db, actor, action, entry_id, path, detail=None, scan_id=None):
+    db.execute("INSERT INTO events(ts,actor,action,entry_id,path,detail_json,scan_id) VALUES (?,?,?,?,?,?,?)",
+               (now(), actor, action, entry_id, path, json.dumps(detail, sort_keys=True) if detail is not None else "", scan_id))
+
+
+def rel_of(root, path):
+    ap = os.path.abspath(path)
+    r = os.path.relpath(ap, root)
+    if r == "." or r.startswith(".."):
+        return None
+    return r
+
+
+def resolve_rel(a, root, arg, must_exist=False):
+    """Path argument -> relative path under root (not following symlinks on the final component)."""
+    cands = []
+    if os.path.isabs(arg):
+        cands.append(os.path.abspath(arg))
+    else:
+        cands.append(os.path.abspath(arg))
+        cands.append(os.path.abspath(os.path.join(root, arg)))
+    # also compare via realpath of the parent (handles /Documents/user vs ~/Documents)
+    rr = os.path.realpath(root)
+    for c in list(cands):
+        par, base = os.path.split(c)
+        cands.append(os.path.join(os.path.realpath(par), base))
+    seen = []
+    for c in cands:
+        for rt in (root, rr):
+            r = rel_of(rt, c)
+            if r and r not in seen:
+                seen.append(r)
+                if os.path.lexists(os.path.join(root, r)):
+                    return r
+    for c in cands:
+        for rt in (root, rr):
+            r = rel_of(rt, c)
+            if r:
+                return None if must_exist else r
+    return None
+
+
+def find_entry(db, a, root, arg):
+    if arg.isdigit():
+        row = db.execute("SELECT * FROM entries WHERE id=?", (int(arg),)).fetchone()
+        if row:
+            return row
+    rels = []
+    r = resolve_rel(a, root, arg)
+    if r:
+        rels.append(r)
+    rels.append(arg.strip("/"))
+    for r in rels:
+        row = db.execute("SELECT * FROM entries WHERE path=?", (r,)).fetchone()
+        if row:
+            return row
+    return None
+
+
+# ---------------------------------------------------------------- record building
+def classify_name(name, is_dir):
+    if is_dir:
+        if name in NOISY_DIRS or any(fnmatch.fnmatch(name, g) for g in NOISY_GLOBS):
+            return "noisy"
+        return ""
+    if name in JUNK_NAMES or any(fnmatch.fnmatch(name, g) for g in JUNK_GLOBS):
+        return "junk"
+    return ""
+
+
+class Recorder:
+    """Builds entry dicts and writes them (insert/update) with events."""
+
+    def __init__(self, db, root, actor, scan_id=None, baseline=False, note="", dry=False, xattrs=True):
+        self.db, self.root, self.actor = db, root, actor
+        self.scan_id, self.baseline, self.note, self.dry = scan_id, baseline, note, dry
+        self.xattrs = xattrs
+        self.mounts = load_mountinfo()
+        self.datasets = set()
+        self.root_dev = None
+        self.stats = {k: 0 for k in ("files", "dirs", "symlinks", "other", "repos", "worktrees", "collapsed_noisy",
+                                     "collapsed_mounts", "skipped_junk", "new", "changed", "unchanged",
+                                     "reappeared", "removed", "errors")}
+        self.bytes_logical = 0
+        self.bytes_disk = 0
+        self.new_sample, self.removed_sample = [], []
+        self.writes = 0
+        self.seen = set() if dry else None
+
+    def dataset_for(self, dev):
+        m = self.mounts.get(dev)
+        if m and m[0] == "zfs":
+            self.datasets.add(m[1])
+            return m[1]
+        return ""
+
+    def maybe_commit(self):
+        if self.dry:
+            return
+        self.writes += 1
+        if self.writes % 20000 == 0:
+            self.db.execute("COMMIT")
+            self.db.execute("BEGIN IMMEDIATE")
+
+    def build(self, abspath, rel, s, kind, collapsed="", info=None, stored_git=""):
+        name = os.path.basename(rel)
+        ext = ""
+        if kind == "file" and "." in name.strip("."):
+            ext = name.rsplit(".", 1)[-1].lower()[:16]
+        link = ""
+        if kind == "symlink":
+            try:
+                link = os.readlink(abspath)
+            except OSError:
+                pass
+        xa = read_xattrs(abspath) if self.xattrs else ""
+        inf = infer_fields(rel, kind, ext, info, link, xa, collapsed)
+        mode = s["mode"]
+        d = {
+            "path": rel, "name": name, "parent": os.path.dirname(rel), "ext": ext, "kind": kind,
+            "vcs": (info or {}).get("vcs", ""), "collapsed": collapsed,
+            "inode": s["ino"], "nlink": s["nlink"], "uid": s["uid"], "owner": user_name(s["uid"]),
+            "gid": s["gid"], "group_name": group_name(s["gid"]),
+            "mode": mode, "mode_octal": format(mode & 0o7777, "04o"), "mode_sym": st.filemode(mode),
+            "size_bytes": s["size"], "disk_bytes": s["blocks"] * 512, "blksize": s["blksize"],
+            "birthtime": s["btime"], "mtime": s["mtime"], "ctime": s["ctime"], "atime": s["atime"],
+            "attrs": s["attrs"], "dev": s["dev"], "zfs_dataset": self.dataset_for(s["dev"]),
+            "xattrs_json": xa, "link_target": link,
+            "git_json": json.dumps(info, sort_keys=True) if info else "", "git_text": git_text(info),
+        }
+        return d, inf
+
+    def write(self, d, inf, existing):
+        t = now()
+        rel = d["path"]
+        if existing is None:
+            row = dict(d)
+            row.update({"status": "active", "first_seen": t, "last_seen": t, "last_scan": self.scan_id,
+                        "added_by": self.actor,
+                        "when_added": d["birthtime"] if d["birthtime"] else d["mtime"],
+                        "when_src": "birthtime" if d["birthtime"] else "mtime",
+                        "who": inf["who"], "who_src": "inferred" if inf["who"] else "",
+                        "what": inf["what"], "what_src": "inferred" if inf["what"] else "",
+                        "origin": inf["origin"], "origin_src": "inferred" if inf["origin"] else "",
+                        "notes": self.note if self.baseline else ""})
+            self.stats["new"] += 1
+            if len(self.new_sample) < 100:
+                self.new_sample.append(rel)
+            if self.dry:
+                return None
+            cols = list(row.keys())
+            cur = self.db.execute("INSERT INTO entries(%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
+                                  [row[c] for c in cols])
+            eid = cur.lastrowid
+            if not self.baseline:
+                add_event(self.db, self.actor, "created", eid, rel,
+                          {"kind": d["kind"], "size": d["size_bytes"], "birthtime": iso_ts(d["birthtime"])}, self.scan_id)
+            self.maybe_commit()
+            return eid
+        # existing entry: refresh metadata, keep manual annotations
+        upd = dict(d)
+        upd.pop("path")
+        upd.update({"status": "active", "last_seen": t, "last_scan": self.scan_id, "removed_at": None})
+        for f, src in (("who", "who_src"), ("what", "what_src"), ("origin", "origin_src")):
+            if existing[src] != "manual" and inf[f] and inf[f] != existing[f]:
+                upd[f] = inf[f]
+                upd[src] = "inferred"
+        for k in ("git_json", "git_text"):
+            if upd[k] == existing[k]:
+                del upd[k]
+        if existing["status"] != "active":
+            self.stats["reappeared"] += 1
+        else:
+            self.stats["changed"] += 1
+        if self.dry:
+            return existing["id"]
+        cols = list(upd.keys())
+        self.db.execute("UPDATE entries SET %s WHERE id=?" % ",".join("%s=?" % c for c in cols),
+                        [upd[c] for c in cols] + [existing["id"]])
+        if existing["status"] != "active":
+            add_event(self.db, self.actor, "reappeared", existing["id"], rel, None, self.scan_id)
+        self.maybe_commit()
+        return existing["id"]
+
+    def touch(self, existing):
+        self.stats["unchanged"] += 1
+        if self.dry:
+            return
+        self.db.execute("UPDATE entries SET last_scan=?, last_seen=? WHERE id=?", (self.scan_id, now(), existing["id"]))
+        self.maybe_commit()
+
+    def count(self, d):
+        k = d["kind"]
+        if d["collapsed"]:
+            self.stats["collapsed_mounts" if d["collapsed"].startswith("mount:") else "collapsed_noisy"] += 1
+        if k == "repo":
+            self.stats["repos"] += 1
+        elif k == "worktree":
+            self.stats["worktrees"] += 1
+        elif k == "file":
+            self.stats["files"] += 1
+            self.bytes_logical += d["size_bytes"] or 0
+            self.bytes_disk += d["disk_bytes"] or 0
+        elif k == "dir":
+            self.stats["dirs"] += 1
+        elif k == "symlink":
+            self.stats["symlinks"] += 1
+        else:
+            self.stats["other"] += 1
+
+    def process(self, abspath, rel, s, kind, collapsed="", has_vcs=False):
+        """Record one entry. Fast path when unchanged."""
+        existing = self.db.execute(
+            "SELECT id,status,kind,collapsed,ctime,mtime,size_bytes,inode,git_json,git_text,who,who_src,what,what_src,origin,origin_src "
+            "FROM entries WHERE path=?", (rel,)).fetchone()
+        if self.seen is not None:
+            self.seen.add(rel)
+        info = None
+        if has_vcs:
+            info = git_full(abspath, existing["git_json"] if existing else "")
+            if info:
+                kind = info["kind"]
+            else:
+                has_vcs = False
+        if (existing and existing["status"] == "active" and existing["kind"] == kind
+                and (not info or json.dumps(info, sort_keys=True) == existing["git_json"])
+                and existing["collapsed"] == collapsed and existing["ctime"] == s["ctime"]
+                and existing["mtime"] == s["mtime"] and existing["size_bytes"] == s["size"]
+                and existing["inode"] == s["ino"]):
+            kd = kind
+            self.count({"kind": kd, "collapsed": collapsed, "size_bytes": s["size"], "disk_bytes": s["blocks"] * 512})
+            self.touch(existing)
+            return
+        d, inf = self.build(abspath, rel, s, kind, collapsed, info)
+        self.count(d)
+        self.write(d, inf, existing)
+
+
+class Walker:
+    def __init__(self, rec, root, progress=False):
+        self.rec, self.root, self.progress = rec, root, progress
+        self.n = 0
+
+    def run(self):
+        rec, root = self.rec, self.root
+        rs = statx(root)
+        if rs is None or not st.S_ISDIR(rs["mode"]):
+            raise DoclogError("root %s is not a readable directory" % root)
+        rec.root_dev = rs["dev"]
+        rec.dataset_for(rs["dev"])
+        stack = [(root, "")]
+        while stack:
+            dpath, drel = stack.pop()
+            try:
+                it = list(os.scandir(dpath))
+            except OSError as e:
+                rec.stats["errors"] += 1
+                print("doclog: cannot read %s: %s" % (dpath, e), file=sys.stderr)
+                continue
+            for de in it:
+                name = de.name
+                try:
+                    is_link = de.is_symlink()
+                    is_dir = (not is_link) and de.is_dir(follow_symlinks=False)
+                except OSError:
+                    rec.stats["errors"] += 1
+                    continue
+                cls = classify_name(name, is_dir)
+                if cls == "junk":
+                    rec.stats["skipped_junk"] += 1
+                    continue
+                apath = de.path
+                rel = (drel + "/" + name) if drel else name
+                s = statx(apath)
+                if s is None:
+                    rec.stats["errors"] += 1
+                    continue
+                self.n += 1
+                if self.progress and self.n % 50000 == 0:
+                    print("doclog: ... %d entries" % self.n, file=sys.stderr)
+                if is_link:
+                    rec.process(apath, rel, s, "symlink")
+                elif is_dir:
+                    if cls == "noisy":
+                        rec.process(apath, rel, s, "dir", collapsed="noisy:" + name)
+                        continue
+                    if any(os.path.lexists(os.path.join(apath, m)) for m in VCS_MARKERS):
+                        if os.path.lexists(os.path.join(apath, ".git")):
+                            rec.process(apath, rel, s, "dir", has_vcs=True)
+                            continue
+                        rec.process(apath, rel, s, "dir", collapsed="vcs:" + next(m for m in VCS_MARKERS if os.path.lexists(os.path.join(apath, m))))
+                        continue
+                    if s["dev"] != rec.root_dev:
+                        m = rec.mounts.get(s["dev"])
+                        if not m or m[0] != "zfs":
+                            rec.process(apath, rel, s, "dir", collapsed="mount:%s" % (m[0] if m else "?"))
+                            continue
+                    rec.process(apath, rel, s, "dir")
+                    stack.append((apath, rel))
+                elif st.S_ISREG(s["mode"]):
+                    rec.process(apath, rel, s, "file")
+                else:
+                    rec.process(apath, rel, s, "other")
+
+
+# ---------------------------------------------------------------- ZFS
+def run_zfs(args, timeout=60):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise DoclogError("%s failed: %s" % (args[0], e))
+    if r.returncode != 0:
+        raise DoclogError("%s failed: %s" % (" ".join(args[:3]), r.stderr.strip()[:200]))
+    return r.stdout
+
+
+def fnum(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def inum(v):
+    f = fnum(v)
+    return int(f) if f is not None else None
+
+
+def refresh_zfs(db, datasets):
+    datasets = sorted(d for d in datasets if d)
+    if not datasets:
+        return {"datasets": 0, "snapshots": 0}
+    t = now()
+    out = run_zfs(["zfs", "get", "-H", "-p", "-o", "name,property,value,source", "all"] + datasets)
+    props = {}
+    for ln in out.splitlines():
+        f = ln.split("\t")
+        if len(f) == 4:
+            props.setdefault(f[0], {})[f[1]] = {"value": f[2], "source": f[3]}
+    pools = set()
+    for ds, pr in props.items():
+        g = lambda k: pr.get(k, {}).get("value", "")
+        pool = ds.split("/")[0]
+        pools.add(pool)
+        db.execute("""INSERT OR REPLACE INTO zfs_datasets(dataset,pool,mountpoint,type,creation,used,available,referenced,
+            logicalused,logicalreferenced,compressratio,compression,recordsize,sync,atime,xattr,acltype,copies,props_json,captured_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (ds, pool, g("mountpoint"), g("type"), fnum(g("creation")), inum(g("used")), inum(g("available")),
+                    inum(g("referenced")), inum(g("logicalused")), inum(g("logicalreferenced")), fnum(g("compressratio")),
+                    g("compression"), inum(g("recordsize")), g("sync"), g("atime"), g("xattr"), g("acltype"),
+                    inum(g("copies")), json.dumps(pr, sort_keys=True), t))
+    nsnap = 0
+    try:
+        so = run_zfs(["zfs", "list", "-H", "-p", "-t", "snapshot", "-d", "1", "-o", "name,creation,used,referenced"] + datasets)
+    except DoclogError:
+        so = ""
+    db.execute("UPDATE zfs_snapshots SET present=0 WHERE dataset IN (%s)" % ",".join("?" * len(datasets)), datasets)
+    for ln in so.splitlines():
+        f = ln.split("\t")
+        if len(f) < 4 or "@" not in f[0]:
+            continue
+        ds, snap = f[0].split("@", 1)
+        db.execute("INSERT OR REPLACE INTO zfs_snapshots(name,dataset,snap,creation,used,referenced,present,captured_at) VALUES (?,?,?,?,?,?,1,?)",
+                   (f[0], ds, snap, fnum(f[1]), inum(f[2]), inum(f[3]), t))
+        nsnap += 1
+    for pool in pools:
+        try:
+            po = run_zfs(["zpool", "get", "-H", "-p", "-o", "property,value,source", "all", pool])
+        except DoclogError:
+            continue
+        pp = {}
+        for ln in po.splitlines():
+            f = ln.split("\t")
+            if len(f) == 3:
+                pp[f[0]] = {"value": f[1], "source": f[2]}
+        db.execute("INSERT OR REPLACE INTO zfs_pools(pool,health,size,allocated,free,props_json,captured_at) VALUES (?,?,?,?,?,?,?)",
+                   (pool, pp.get("health", {}).get("value", ""), inum(pp.get("size", {}).get("value")),
+                    inum(pp.get("allocated", {}).get("value")), inum(pp.get("free", {}).get("value")),
+                    json.dumps(pp, sort_keys=True), t))
+    return {"datasets": len(props), "snapshots": nsnap}
+
+
+# ---------------------------------------------------------------- output helpers
+def row_dict(r, full=True):
+    d = dict(r)
+    for f in TIME_FIELDS:
+        if f in d:
+            d[f + "_ts"] = d[f]
+            d[f] = iso_ts(d[f])
+    for f in ("xattrs_json", "git_json"):
+        if f in d:
+            try:
+                d[f[:-5]] = json.loads(d[f]) if d[f] else None
+            except ValueError:
+                d[f[:-5]] = None
+            del d[f]
+    d.pop("git_text", None)
+    return d
+
+
+def emit_json(obj):
+    print(json.dumps(obj, indent=2, sort_keys=False, default=str))
+
+
+def print_table(rows, long=False):
+    if not rows:
+        print("(no matching entries)")
+        return
+    print("%-7s %-16s %-9s %9s %-14s %s" % ("ID", "ADDED", "KIND", "SIZE", "WHO", "PATH"))
+    for r in rows:
+        kind = r["kind"] + ("*" if r["collapsed"] else "")
+        if r["status"] != "active":
+            kind = "REMOVED"
+        who = (r["who"] or "-")[:14]
+        print("%-7d %-16s %-9s %9s %-14s %s" % (r["id"], fmt_ts(r["when_added"], "%Y-%m-%d %H:%M"), kind,
+                                               hs(r["size_bytes"]) if r["kind"] == "file" else "-", who, r["path"]))
+        if long or r["annotated_at"]:
+            bits = []
+            for k in ("what", "why", "origin", "notes"):
+                if r[k]:
+                    bits.append("%s: %s" % (k, r[k][:200]))
+            if bits:
+                print("        " + " | ".join(bits))
+    print("(%d row%s; * = collapsed, contents not itemised)" % (len(rows), "" if len(rows) == 1 else "s"))
+
+
+# ---------------------------------------------------------------- filters
+def build_filters(a, default_status="active"):
+    w, p = [], []
+    status = getattr(a, "status", None) or default_status
+    if status != "all":
+        w.append("e.status=?")
+        p.append(status)
+    if getattr(a, "who", None):
+        w.append("e.who LIKE ?")
+        p.append("%" + a.who + "%")
+    if getattr(a, "owner", None):
+        w.append("e.owner=?")
+        p.append(a.owner)
+    if getattr(a, "kind", None):
+        ks = [k.strip() for k in a.kind.split(",") if k.strip()]
+        w.append("e.kind IN (%s)" % ",".join("?" * len(ks)))
+        p += ks
+    if getattr(a, "ext", None):
+        es = [x.strip().lstrip(".").lower() for x in a.ext.split(",") if x.strip()]
+        w.append("e.ext IN (%s)" % ",".join("?" * len(es)))
+        p += es
+    if getattr(a, "dataset", None):
+        w.append("e.zfs_dataset LIKE ?")
+        p.append("%" + a.dataset + "%")
+    if getattr(a, "under", None):
+        u = a.under.strip("/")
+        w.append("(e.path=? OR e.path LIKE ? ESCAPE '\\')")
+        p += [u, u.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"]
+    if getattr(a, "unannotated", False):
+        w.append("e.annotated_at IS NULL")
+    if getattr(a, "annotated", False):
+        w.append("e.annotated_at IS NOT NULL")
+    if getattr(a, "has_xattr", False):
+        w.append("e.xattrs_json != ''")
+    if getattr(a, "min_size", None):
+        w.append("e.size_bytes>=?")
+        p.append(parse_size(a.min_size))
+    if getattr(a, "max_size", None):
+        w.append("e.size_bytes<=?")
+        p.append(parse_size(a.max_size))
+    field = DATE_FIELD_MAP.get(getattr(a, "date_field", None) or "added")
+    if field is None:
+        raise DoclogError("--date-field must be one of %s" % ", ".join(sorted(DATE_FIELD_MAP)))
+    if getattr(a, "since", None):
+        w.append("e.%s>=?" % field)
+        p.append(parse_when(a.since))
+    if getattr(a, "until", None):
+        u = parse_when(a.until)
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", a.until):
+            u += 86400  # a bare date means "through the end of that day"
+        w.append("e.%s<?" % field)
+        p.append(u)
+    return w, p
+
+
+def order_clause(a, default="added", desc=True):
+    key = getattr(a, "sort", None) or default
+    col = SORT_MAP.get(key)
+    if col is None:
+        raise DoclogError("--sort must be one of %s" % ", ".join(sorted(SORT_MAP)))
+    d = desc if not getattr(a, "asc", False) else False
+    if key in ("path", "name") and not getattr(a, "desc", False):
+        d = False if not getattr(a, "desc", False) else True
+    return "e.%s %s, e.id %s" % (col, "DESC" if d else "ASC", "DESC" if d else "ASC")
+
+
+def add_filter_args(sp, status_default=None):
+    sp.add_argument("--who")
+    sp.add_argument("--owner", help="filesystem owner")
+    sp.add_argument("--kind", help="file,dir,repo,worktree,symlink,other (comma list)")
+    sp.add_argument("--ext", help="extension(s), comma list")
+    sp.add_argument("--status", choices=["active", "removed", "all"], default=status_default)
+    sp.add_argument("--since", help="date/relative (2026-12-01, 7d, 2w, 3mo, today)")
+    sp.add_argument("--until", help="date/relative; a bare date includes that whole day")
+    sp.add_argument("--date-field", choices=sorted(DATE_FIELD_MAP), default="added",
+                    help="which date --since/--until apply to (default: added)")
+    sp.add_argument("--unannotated", action="store_true", help="only entries nobody has annotated yet")
+    sp.add_argument("--annotated", action="store_true")
+    sp.add_argument("--min-size", help="e.g. 10M")
+    sp.add_argument("--max-size")
+    sp.add_argument("--under", help="only paths under this folder (relative to the root)")
+    sp.add_argument("--dataset", help="ZFS dataset name contains")
+    sp.add_argument("--has-xattr", action="store_true")
+    sp.add_argument("--sort", choices=sorted(SORT_MAP), help="added|birthtime|mtime|ctime|atime|size|disk|path|name|seen")
+    sp.add_argument("--asc", action="store_true", help="ascending instead of newest/largest first")
+    sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--long", "-l", action="store_true", help="show what/why/origin/notes for every row")
+    sp.add_argument("--json", action="store_true")
+
+
+# ---------------------------------------------------------------- commands
+def cmd_add(a):
+    root = root_path(a)
+    db = open_db(a)
+    rel = resolve_rel(a, root, a.path, must_exist=True)
+    if not rel:
+        raise DoclogError("%s does not exist under %s" % (a.path, root))
+    ap = os.path.join(root, rel)
+    s = statx(ap)
+    if s is None:
+        raise DoclogError("cannot stat %s" % ap)
+    mode = s["mode"]
+    kind = "symlink" if st.S_ISLNK(mode) else "dir" if st.S_ISDIR(mode) else "file" if st.S_ISREG(mode) else "other"
+    name = os.path.basename(rel)
+    collapsed = ""
+    has_vcs = False
+    if kind == "dir":
+        if os.path.lexists(os.path.join(ap, ".git")):
+            has_vcs = True
+        elif classify_name(name, True) == "noisy":
+            collapsed = "noisy:" + name
+    actor = actor_name(a)
+    rec = Recorder(db, root, actor, xattrs=True)
+    existing = db.execute("SELECT * FROM entries WHERE path=?", (rel,)).fetchone()
+    info = git_full(ap, existing["git_json"] if existing else "") if has_vcs else None
+    if info:
+        kind = info["kind"]
+    d, inf = rec.build(ap, rel, s, kind, collapsed, info)
+    who = a.who or os.environ.get("DOCLOG_WHO") or ""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        eid = rec.write(d, inf, existing)
+        manual = {}
+        for f in ("who", "what", "why", "origin", "notes"):
+            v = who if f == "who" else getattr(a, f if f != "origin" else "where", None)
+            if v:
+                manual[f] = v
+        sets, vals = [], []
+        for f, v in manual.items():
+            sets.append("%s=?" % f)
+            vals.append(v)
+            if f != "notes":
+                sets.append("%s_src='manual'" % f)
+        wh = parse_when(a.when) if a.when else None
+        if wh:
+            sets += ["when_added=?", "when_src='manual'"]
+            vals.append(wh)
+        if manual or wh:
+            sets.append("annotated_at=?")
+            vals.append(now())
+        if sets:
+            db.execute("UPDATE entries SET %s WHERE id=?" % ",".join(sets), vals + [eid])
+        add_event(db, actor, "added" if existing is None else "updated", eid, rel,
+                  {"manual": manual, "when": iso_ts(wh) if wh else None, "via": "doclog add"})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    row = db.execute("SELECT * FROM entries WHERE id=?", (eid,)).fetchone()
+    if a.json:
+        emit_json(row_dict(row))
+    else:
+        print("%s entry #%d: %s [%s]" % ("Added" if existing is None else "Updated", eid, rel, row["kind"]))
+        print("  who=%s  what=%s" % (row["who"] or "-", row["what"] or "-"))
+        print("  why=%s  where=%s  when=%s (%s)" % (row["why"] or "-", row["origin"] or "-", fmt_ts(row["when_added"]), row["when_src"]))
+
+
+def cmd_annotate(a):
+    root = root_path(a)
+    db = open_db(a)
+    row = find_entry(db, a, root, a.target)
+    if not row:
+        raise DoclogError("no entry for %r (use 'doclog add' first)" % a.target)
+    actor = actor_name(a)
+    sets, vals, diff = [], [], {}
+    who = a.who or os.environ.get("DOCLOG_WHO") or None
+    for f, v in (("who", who), ("what", a.what), ("why", a.why), ("origin", a.where)):
+        if v is not None:
+            sets += ["%s=?" % f, "%s_src='manual'" % f]
+            vals.append(v)
+            diff[f] = [row[f], v]
+    if a.notes is not None:
+        nv = a.notes
+        diff["notes"] = [row["notes"], nv]
+        sets.append("notes=?")
+        vals.append(nv)
+    if a.add_note:
+        nv = (row["notes"] + "\n" if row["notes"] else "") + a.add_note
+        diff["notes"] = [row["notes"], nv]
+        sets.append("notes=?")
+        vals.append(nv)
+    if a.when:
+        wh = parse_when(a.when)
+        sets += ["when_added=?", "when_src='manual'"]
+        vals.append(wh)
+        diff["when_added"] = [iso_ts(row["when_added"]), iso_ts(wh)]
+    if not sets:
+        raise DoclogError("nothing to annotate: give --who/--what/--why/--where/--notes/--add-note/--when")
+    sets.append("annotated_at=?")
+    vals.append(now())
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("UPDATE entries SET %s WHERE id=?" % ",".join(sets), vals + [row["id"]])
+    add_event(db, actor, "annotated", row["id"], row["path"], diff)
+    db.execute("COMMIT")
+    row = db.execute("SELECT * FROM entries WHERE id=?", (row["id"],)).fetchone()
+    if a.json:
+        emit_json(row_dict(row))
+    else:
+        print("Annotated #%d %s" % (row["id"], row["path"]))
+        for k, (o, n) in diff.items():
+            print("  %s: %s -> %s" % (k, o or "-", n or "-"))
+
+
+def cmd_scan(a):
+    root = root_path(a)
+    db = open_db(a)
+    actor = actor_name(a)
+    prior = db.execute("SELECT COUNT(*) FROM scans").fetchone()[0]
+    if prior == 0 and not a.baseline:
+        raise DoclogError("no scan has been recorded yet: run 'doclog scan --baseline' first (imports everything that already exists)")
+    note = a.note or BASELINE_NOTE
+    t0 = time.time()
+    scan_id = None
+    if not a.dry_run:
+        db.execute("BEGIN IMMEDIATE")
+        scan_id = db.execute("INSERT INTO scans(started,root,baseline,actor,note) VALUES (?,?,?,?,?)",
+                             (t0, root, 1 if a.baseline else 0, actor, note if a.baseline else "")).lastrowid
+    rec = Recorder(db, root, actor, scan_id, a.baseline, note, a.dry_run, xattrs=not a.no_xattrs)
+    try:
+        Walker(rec, root, progress=sys.stderr.isatty() or a.progress).run()
+        total_seen = sum(rec.stats[k] for k in ("files", "dirs", "symlinks", "other", "repos", "worktrees"))
+        active_before = db.execute("SELECT COUNT(*) FROM entries WHERE status='active'").fetchone()[0]
+        removed_info = "ok"
+        if total_seen == 0 and active_before > 0:
+            removed_info = "skipped (scan saw nothing - refusing to mark everything removed)"
+        else:
+            if a.dry_run:
+                rows = [r for r in db.execute("SELECT id,path FROM entries WHERE status='active'") if r["path"] not in rec.seen]
+            else:
+                rows = db.execute("SELECT id,path FROM entries WHERE status='active' AND (last_scan IS NULL OR last_scan!=?)",
+                                  (scan_id,)).fetchall()
+            for r in rows:
+                if os.path.lexists(os.path.join(root, r["path"])):
+                    continue  # still there, just inside a collapsed folder
+                rec.stats["removed"] += 1
+                if len(rec.removed_sample) < 100:
+                    rec.removed_sample.append(r["path"])
+                if not a.dry_run:
+                    db.execute("UPDATE entries SET status='removed', removed_at=? WHERE id=?", (now(), r["id"]))
+                    add_event(db, actor, "removed", r["id"], r["path"], None, scan_id)
+        zinfo = None
+        if not a.no_zfs and not a.dry_run:
+            try:
+                zinfo = refresh_zfs(db, rec.datasets)
+            except DoclogError as e:
+                zinfo = {"error": str(e)}
+        dur = time.time() - t0
+        stats = dict(rec.stats)
+        stats.update({"bytes_logical": rec.bytes_logical, "bytes_on_disk": rec.bytes_disk,
+                      "seconds": round(dur, 2), "removal_check": removed_info, "zfs": zinfo,
+                      "datasets": sorted(rec.datasets), "baseline": bool(a.baseline), "dry_run": bool(a.dry_run)})
+        if not a.dry_run:
+            if a.baseline:
+                add_event(db, actor, "baseline", None, "", {"note": note, "new": rec.stats["new"], "root": root}, scan_id)
+                db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('baseline_at',?)", (iso_ts(t0),))
+            db.execute("UPDATE scans SET finished=?, stats_json=? WHERE id=?", (now(), json.dumps(stats), scan_id))
+            db.execute("COMMIT")
+    except BaseException:
+        if not a.dry_run:
+            try:
+                db.execute("COMMIT")  # keep what was imported; scan row stays unfinished
+            except sqlite3.Error:
+                pass
+        raise
+    out = {"scan_id": scan_id, "root": root, "stats": stats, "new_sample": rec.new_sample[:50], "removed_sample": rec.removed_sample[:50]}
+    if a.json:
+        emit_json(out)
+        return
+    print("%sScan of %s %s in %.1fs" % ("[DRY RUN] " if a.dry_run else "", root, "(baseline)" if a.baseline else "", dur))
+    s = stats
+    print("  files %d | dirs %d | git repos %d | worktrees %d | symlinks %d | other %d" % (s["files"], s["dirs"], s["repos"], s["worktrees"], s["symlinks"], s["other"]))
+    print("  collapsed noisy dirs %d | mounts %d | junk files skipped %d | errors %d" % (s["collapsed_noisy"], s["collapsed_mounts"], s["skipped_junk"], s["errors"]))
+    print("  new %d | changed %d | unchanged %d | reappeared %d | removed %d" % (s["new"], s["changed"], s["unchanged"], s["reappeared"], s["removed"]))
+    print("  data: %s logical, %s on disk" % (hs(rec.bytes_logical), hs(rec.bytes_disk)))
+    if zinfo:
+        print("  zfs: %s" % json.dumps(zinfo))
+    if not a.baseline:
+        for pth in rec.new_sample[:20]:
+            print("  + " + pth)
+        for pth in rec.removed_sample[:20]:
+            print("  - " + pth)
+
+
+def fts_query(q):
+    toks = shlex.split(q)
+    if not toks:
+        raise DoclogError("empty query")
+    return toks
+
+
+def cmd_search(a):
+    db = open_db(a)
+    toks = fts_query(" ".join(a.query))
+    w, p = build_filters(a)
+    short = any(len(t) < 3 for t in toks)
+    if short:
+        for t in toks:
+            like = "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            w.append("(e.path LIKE ? ESCAPE '\\' OR e.who LIKE ? ESCAPE '\\' OR e.what LIKE ? ESCAPE '\\' OR e.why LIKE ? ESCAPE '\\' OR e.origin LIKE ? ESCAPE '\\' OR e.notes LIKE ? ESCAPE '\\' OR e.git_text LIKE ? ESCAPE '\\')")
+            p += [like] * 7
+        sql = "SELECT e.* FROM entries e"
+        order = order_clause(a)
+    else:
+        match = " AND ".join('"%s"' % t.replace('"', '""') for t in toks)
+        sql = "SELECT e.* FROM entries_fts f JOIN entries e ON e.id=f.rowid"
+        w.append("entries_fts MATCH ?")
+        p.append(match)
+        order = order_clause(a) if a.sort else "bm25(entries_fts), e.id"
+    sql += (" WHERE " + " AND ".join(w) if w else "") + " ORDER BY " + order + " LIMIT ?"
+    rows = db.execute(sql, p + [a.limit]).fetchall()
+    if a.json:
+        emit_json([row_dict(r) for r in rows])
+    else:
+        print_table(rows, a.long)
+
+
+def cmd_list(a):
+    db = open_db(a)
+    w, p = build_filters(a)
+    limit = a.recent if a.recent else a.limit
+    order = order_clause(a)
+    sql = "SELECT e.* FROM entries e" + (" WHERE " + " AND ".join(w) if w else "") + " ORDER BY " + order + " LIMIT ?"
+    rows = db.execute(sql, p + [limit]).fetchall()
+    if a.json:
+        emit_json([row_dict(r) for r in rows])
+    else:
+        print_table(rows, a.long)
+
+
+def zfs_summary(db):
+    ds = [dict(r) for r in db.execute("SELECT * FROM zfs_datasets ORDER BY dataset")]
+    for d in ds:
+        d["creation"] = iso_ts(d["creation"])
+        d["captured_at"] = iso_ts(d["captured_at"])
+        d["snapshots_present"] = db.execute("SELECT COUNT(*) FROM zfs_snapshots WHERE dataset=? AND present=1", (d["dataset"],)).fetchone()[0]
+        d["props"] = json.loads(d.pop("props_json") or "{}")
+    return ds
+
+
+def cmd_show(a):
+    root = root_path(a)
+    db = open_db(a)
+    row = find_entry(db, a, root, a.target)
+    if not row:
+        raise DoclogError("no entry for %r" % a.target)
+    evs = db.execute("SELECT * FROM events WHERE entry_id=? ORDER BY id", (row["id"],)).fetchall()
+    zd = db.execute("SELECT * FROM zfs_datasets WHERE dataset=?", (row["zfs_dataset"],)).fetchone() if row["zfs_dataset"] else None
+    if a.json:
+        o = row_dict(row)
+        o["events"] = [{"id": e["id"], "ts": iso_ts(e["ts"]), "actor": e["actor"], "action": e["action"],
+                        "detail": json.loads(e["detail_json"]) if e["detail_json"] else None} for e in evs]
+        if zd:
+            z = dict(zd)
+            z["creation"] = iso_ts(z["creation"])
+            z["captured_at"] = iso_ts(z["captured_at"])
+            z["props"] = json.loads(z.pop("props_json") or "{}")
+            o["zfs"] = z
+        emit_json(o)
+        return
+    r = row
+    print("#%d  %s   [%s%s]  %s" % (r["id"], r["path"], r["kind"], "*" + r["collapsed"] if r["collapsed"] else "", r["status"]))
+    print("  WHO    %s%s" % (r["who"] or "-", "  (%s)" % r["who_src"] if r["who_src"] else ""))
+    print("  WHAT   %s%s" % (r["what"] or "-", "  (%s)" % r["what_src"] if r["what_src"] else ""))
+    print("  WHY    %s" % (r["why"] or "-"))
+    print("  WHERE  %s   (full path: %s)" % (r["origin"] or "-", os.path.join(root_path(a), r["path"])))
+    print("  WHEN   added %s (%s)   first seen %s   last seen %s" % (fmt_ts(r["when_added"]), r["when_src"], fmt_ts(r["first_seen"]), fmt_ts(r["last_seen"])))
+    if r["removed_at"]:
+        print("  REMOVED %s" % fmt_ts(r["removed_at"]))
+    if r["notes"]:
+        print("  NOTES  %s" % r["notes"])
+    print("  --- filesystem / ZFS metadata ---")
+    print("  inode %s  nlink %s  owner %s(%s) group %s(%s)  mode %s %s" % (r["inode"], r["nlink"], r["owner"], r["uid"], r["group_name"], r["gid"], r["mode_octal"], r["mode_sym"]))
+    print("  size %s (%s bytes)  on-disk %s (%s bytes)  blksize %s" % (hs(r["size_bytes"]), r["size_bytes"], hs(r["disk_bytes"]), r["disk_bytes"], r["blksize"]))
+    print("  birthtime %s\n  mtime     %s\n  ctime     %s\n  atime     %s" % tuple(fmt_ts(r[k]) for k in ("birthtime", "mtime", "ctime", "atime")))
+    print("  dev %s  statx-attrs 0x%x  dataset %s" % (r["dev"], r["attrs"] or 0, r["zfs_dataset"] or "-"))
+    if r["link_target"]:
+        print("  symlink -> %s" % r["link_target"])
+    if r["xattrs_json"]:
+        print("  xattrs %s" % r["xattrs_json"])
+    if r["git_json"]:
+        g = json.loads(r["git_json"])
+        print("  git: %s" % ", ".join("%s=%s" % (k, g[k]) for k in ("vcs", "branch", "head_short", "remote", "main_repo", "last_author", "last_date", "last_subject") if g.get(k)))
+    if zd:
+        print("  dataset %s: compression=%s ratio=%s recordsize=%s sync=%s used=%s avail=%s (doclog zfs for all properties)" % (
+            zd["dataset"], zd["compression"], zd["compressratio"], zd["recordsize"], zd["sync"], hs(zd["used"]), hs(zd["available"])))
+    print("  --- history ---")
+    for e in evs[-30:]:
+        print("  %s  %-10s %-12s %s" % (fmt_ts(e["ts"]), e["action"], e["actor"], e["detail_json"][:200]))
+    if not evs:
+        print("  (no events - imported by baseline)")
+
+
+def cmd_stats(a):
+    db = open_db(a)
+    q = lambda sql, *p: db.execute(sql, p).fetchall()
+    one = lambda sql, *p: db.execute(sql, p).fetchone()[0]
+    o = {
+        "db": db_path(a), "root": root_path(a),
+        "db_size_bytes": os.path.getsize(db_path(a)),
+        "entries_total": one("SELECT COUNT(*) FROM entries"),
+        "active": one("SELECT COUNT(*) FROM entries WHERE status='active'"),
+        "removed": one("SELECT COUNT(*) FROM entries WHERE status='removed'"),
+        "by_kind": {r[0]: r[1] for r in q("SELECT kind, COUNT(*) FROM entries WHERE status='active' GROUP BY kind ORDER BY 2 DESC")},
+        "collapsed_dirs": one("SELECT COUNT(*) FROM entries WHERE status='active' AND collapsed!=''"),
+        "annotated": one("SELECT COUNT(*) FROM entries WHERE status='active' AND annotated_at IS NOT NULL"),
+        "unannotated": one("SELECT COUNT(*) FROM entries WHERE status='active' AND annotated_at IS NULL"),
+        "bytes_logical_files": one("SELECT COALESCE(SUM(size_bytes),0) FROM entries WHERE status='active' AND kind='file'"),
+        "bytes_on_disk_files": one("SELECT COALESCE(SUM(disk_bytes),0) FROM entries WHERE status='active' AND kind='file'"),
+        "events": one("SELECT COUNT(*) FROM events"),
+        "scans": one("SELECT COUNT(*) FROM scans"),
+        "added_last_24h": one("SELECT COUNT(*) FROM entries WHERE status='active' AND first_seen>=?", now() - 86400),
+        "top_level": [{"path": r[0], "entries": r[1], "bytes": r[2]} for r in q(
+            "SELECT CASE WHEN instr(path,'/')>0 THEN substr(path,1,instr(path,'/')-1) ELSE path END AS top, COUNT(*), COALESCE(SUM(size_bytes),0) "
+            "FROM entries WHERE status='active' GROUP BY top ORDER BY 2 DESC LIMIT 10")],
+        "top_who": [{"who": r[0] or "(unknown)", "entries": r[1]} for r in q("SELECT who, COUNT(*) FROM entries WHERE status='active' GROUP BY who ORDER BY 2 DESC LIMIT 8")],
+        "top_ext": [{"ext": r[0] or "(none)", "entries": r[1]} for r in q("SELECT ext, COUNT(*) FROM entries WHERE status='active' AND kind='file' GROUP BY ext ORDER BY 2 DESC LIMIT 8")],
+    }
+    ls = db.execute("SELECT * FROM scans ORDER BY id DESC LIMIT 1").fetchone()
+    if ls:
+        o["last_scan"] = {"id": ls["id"], "started": iso_ts(ls["started"]), "finished": iso_ts(ls["finished"]),
+                          "baseline": bool(ls["baseline"]), "stats": json.loads(ls["stats_json"]) if ls["stats_json"] else None}
+    o["zfs"] = [{"dataset": d["dataset"], "mountpoint": d["mountpoint"], "used": d["used"], "available": d["available"],
+                 "compressratio": d["compressratio"], "compression": d["compression"], "recordsize": d["recordsize"],
+                 "sync": d["sync"], "snapshots": d["snapshots_present"]} for d in zfs_summary(db)]
+    if a.json:
+        emit_json(o)
+        return
+    print("doclog database: %s (%s)   root: %s" % (o["db"], hs(o["db_size_bytes"]), o["root"]))
+    print("entries: %d active, %d removed | %d annotated, %d not yet annotated | %d events, %d scans" % (o["active"], o["removed"], o["annotated"], o["unannotated"], o["events"], o["scans"]))
+    print("by kind: " + ", ".join("%s %d" % kv for kv in o["by_kind"].items()) + "   (collapsed folders: %d)" % o["collapsed_dirs"])
+    ratio = (o["bytes_logical_files"] / o["bytes_on_disk_files"]) if o["bytes_on_disk_files"] else 0
+    print("files: %s logical, %s on disk (%.2fx)   added in last 24h: %d" % (hs(o["bytes_logical_files"]), hs(o["bytes_on_disk_files"]), ratio, o["added_last_24h"]))
+    if ls:
+        s = o["last_scan"]
+        print("last scan #%d %s%s: %s" % (s["id"], s["started"], " (baseline)" if s["baseline"] else "", (("%.1fs, new %d, removed %d" % (s["stats"]["seconds"], s["stats"]["new"], s["stats"]["removed"])) if s["stats"] else "unfinished")))
+    print("top-level folders: " + ", ".join("%s (%d)" % (t["path"], t["entries"]) for t in o["top_level"][:8]))
+    print("who: " + ", ".join("%s %d" % (t["who"], t["entries"]) for t in o["top_who"][:6]))
+    for z in o["zfs"]:
+        print("zfs %s: used %s, avail %s, %s ratio %s, recordsize %s, sync=%s, %d snapshots" % (z["dataset"], hs(z["used"]), hs(z["available"]), z["compression"], z["compressratio"], hs(z["recordsize"]), z["sync"], z["snapshots"]))
+
+
+def cmd_zfs(a):
+    db = open_db(a)
+    if a.refresh or db.execute("SELECT COUNT(*) FROM zfs_datasets").fetchone()[0] == 0:
+        ds = {r[0] for r in db.execute("SELECT DISTINCT zfs_dataset FROM entries WHERE zfs_dataset!=''")}
+        if not ds:
+            m = load_mountinfo()
+            sd = statx(root_path(a))
+            if sd and m.get(sd["dev"], ("",))[0] == "zfs":
+                ds = {m[sd["dev"]][1]}
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            res = refresh_zfs(db, ds)
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        if not a.json:
+            print("refreshed: %s" % res)
+    ds = zfs_summary(db)
+    snaps = [dict(r) for r in db.execute("SELECT * FROM zfs_snapshots WHERE present=1 ORDER BY dataset, creation")]
+    for s in snaps:
+        s["creation"] = iso_ts(s["creation"])
+        s["captured_at"] = iso_ts(s["captured_at"])
+    pools = [dict(r) for r in db.execute("SELECT * FROM zfs_pools")]
+    for p in pools:
+        p["captured_at"] = iso_ts(p["captured_at"])
+        p["props"] = json.loads(p.pop("props_json") or "{}")
+    if a.json:
+        emit_json({"pools": pools, "datasets": ds, "snapshots": snaps})
+        return
+    for p in pools:
+        print("pool %s: health %s, size %s, allocated %s, free %s (captured %s)" % (p["pool"], p["health"], hs(p["size"]), hs(p["allocated"]), hs(p["free"]), fmt_ts(p["captured_at"] and dt.datetime.fromisoformat(p["captured_at"]).timestamp())))
+    for d in ds:
+        print("dataset %s  -> %s  (created %s)" % (d["dataset"], d["mountpoint"], d["creation"]))
+        print("  used %s  avail %s  referenced %s  logicalused %s  compressratio %s" % (hs(d["used"]), hs(d["available"]), hs(d["referenced"]), hs(d["logicalused"]), d["compressratio"]))
+        print("  compression=%s recordsize=%s sync=%s atime=%s xattr=%s acltype=%s copies=%s  snapshots=%d" % (d["compression"], hs(d["recordsize"]), d["sync"], d["atime"], d["xattr"], d["acltype"], d["copies"], d["snapshots_present"]))
+        if a.all_props:
+            for k, v in sorted(d["props"].items()):
+                print("    %-24s %-30s (%s)" % (k, v["value"], v["source"]))
+    for s in snaps:
+        print("snapshot %s  created %s  used %s  referenced %s" % (s["name"], s["creation"], hs(s["used"]), hs(s["referenced"])))
+    if not snaps:
+        print("(no snapshots)")
+
+
+EXPORT_COLS = ["id", "path", "kind", "collapsed", "status", "who", "what", "why", "origin", "notes", "when_added", "when_src",
+               "first_seen", "last_seen", "removed_at", "birthtime", "mtime", "ctime", "atime", "size_bytes", "disk_bytes",
+               "inode", "nlink", "uid", "owner", "gid", "group_name", "mode_octal", "mode_sym", "zfs_dataset", "xattrs_json", "git_json"]
+
+
+def cmd_export(a):
+    db = open_db(a)
+    w, p = build_filters(a, "all")
+    rows = db.execute("SELECT e.* FROM entries e" + (" WHERE " + " AND ".join(w) if w else "") + " ORDER BY e.id", p)
+    if a.format == "json":
+        sys.stdout.write("[")
+        first = True
+        for r in rows:
+            sys.stdout.write(("" if first else ",\n") + json.dumps(row_dict(r), default=str))
+            first = False
+        sys.stdout.write("]\n")
+    else:
+        wr = csv.writer(sys.stdout)
+        wr.writerow(EXPORT_COLS)
+        for r in rows:
+            wr.writerow([iso_ts(r[c]) if c in TIME_FIELDS else r[c] for c in EXPORT_COLS])
+
+
+def cmd_events(a):
+    db = open_db(a)
+    rows = db.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (a.limit,)).fetchall()
+    if a.json:
+        emit_json([{"id": e["id"], "ts": iso_ts(e["ts"]), "actor": e["actor"], "action": e["action"], "path": e["path"],
+                    "entry_id": e["entry_id"], "detail": json.loads(e["detail_json"]) if e["detail_json"] else None} for e in rows])
+        return
+    for e in rows:
+        print("%s  #%-6s %-10s %-10s %s %s" % (fmt_ts(e["ts"]), e["id"], e["action"], e["actor"], e["path"], e["detail_json"][:120]))
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--db", help="database file (default $DOCLOG_DB or ~/.local/share/doclog/doclog.db)")
+    common.add_argument("--root", help="tree to catalogue (default $DOCLOG_ROOT or ~/Documents)")
+    common.add_argument("--actor", help="who is running doclog, for the audit log (default $DOCLOG_ACTOR or $USER)")
+    ap = argparse.ArgumentParser(prog="doclog", description="Catalogue of who/what/why/where/when for everything under ~/Documents.")
+    ap.add_argument("--version", action="version", version="doclog " + VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("add", parents=[common], help="record (or update) one file/folder")
+    sp.add_argument("path")
+    for f in ("who", "what", "why", "where", "when", "notes"):
+        sp.add_argument("--" + f)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_add)
+
+    sp = sub.add_parser("annotate", parents=[common], help="fill in who/what/why on an existing entry")
+    sp.add_argument("target", help="path or entry id")
+    for f in ("who", "what", "why", "where", "when", "notes"):
+        sp.add_argument("--" + f)
+    sp.add_argument("--add-note", help="append a line to notes instead of replacing")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_annotate)
+
+    sp = sub.add_parser("scan", parents=[common], help="walk the tree and record what is new/removed")
+    sp.add_argument("--baseline", action="store_true", help="first import of everything that already exists")
+    sp.add_argument("--dry-run", action="store_true", help="walk and report, write nothing")
+    sp.add_argument("--note", help="note stored on baseline entries (default: %r)" % BASELINE_NOTE)
+    sp.add_argument("--no-xattrs", action="store_true")
+    sp.add_argument("--no-zfs", action="store_true", help="skip refreshing ZFS dataset/snapshot tables")
+    sp.add_argument("--progress", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_scan)
+
+    sp = sub.add_parser("search", parents=[common], help="full-text search (substring, case-insensitive) over path/who/what/why/origin/notes/git")
+    sp.add_argument("query", nargs="+", help="words are ANDed; quote phrases")
+    add_filter_args(sp, "active")
+    sp.set_defaults(fn=cmd_search)
+
+    sp = sub.add_parser("list", parents=[common], help="list entries")
+    sp.add_argument("--recent", type=int, metavar="N", help="the N most recently added")
+    add_filter_args(sp, "active")
+    sp.set_defaults(fn=cmd_list)
+
+    sp = sub.add_parser("show", parents=[common], help="full details and history of one entry")
+    sp.add_argument("target")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_show)
+
+    sp = sub.add_parser("stats", parents=[common], help="database summary")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_stats)
+
+    sp = sub.add_parser("zfs", parents=[common], help="ZFS dataset/pool/snapshot metadata")
+    sp.add_argument("--refresh", action="store_true", help="re-read from zfs now")
+    sp.add_argument("--all-props", action="store_true", help="print every dataset property")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_zfs)
+
+    sp = sub.add_parser("export", parents=[common], help="dump entries as json or csv")
+    sp.add_argument("--format", choices=["json", "csv"], default="json")
+    for f, k in (("--who", {}), ("--kind", {}), ("--status", {"choices": ["active", "removed", "all"]}), ("--since", {}), ("--until", {})):
+        sp.add_argument(f, **k)
+    sp.add_argument("--date-field", choices=sorted(DATE_FIELD_MAP), default="added")
+    sp.set_defaults(fn=cmd_export)
+
+    sp = sub.add_parser("events", parents=[common], help="recent audit-log events")
+    sp.add_argument("--limit", type=int, default=30)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_events)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    try:
+        a.fn(a)
+    except DoclogError as e:
+        print("doclog: %s" % e, file=sys.stderr)
+        return 2
+    except sqlite3.OperationalError as e:
+        print("doclog: database error: %s" % e, file=sys.stderr)
+        return 3
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

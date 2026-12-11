@@ -1,0 +1,22 @@
+# doclog why-log
+
+## 2026-12-11 - created (Pictor, at David's request t51u/t52u)
+David asked for a database that tracks every new file/folder added to Tower5810 ~/Documents with who/what/why/where/when,
+usable by a human and bots, with git folders documented at folder level, later told us to import all existing files with
+a note and keep all ZFS metadata.
+
+Decision: SQLite (stdlib sqlite3, WAL, FTS5 trigram). Reasons: already on Tower (SQLite 3.46, Python 3.14), zero
+dependencies; one file; concurrent readers while one writer (bots call add/annotate at random times); FTS5 gives
+substring search over names/notes; triggers give an append-only audit log. Rejected: DuckDB (analytics engine, one writer
+process holds the file, not installed, bad for many small writes); JSONL (no indexes, no search, no safe concurrent edits);
+TinyDB/LMDB (key-value, no SQL/FTS, extra dependency); PostgreSQL (daemon, auth, overkill for one machine).
+
+Choices:
+* DB lives in ~/.local/share/doclog/, outside ~/Documents, so writing it never shows up as a new Documents file.
+* Walk does not follow symlinks, does not descend into repos or noisy folders (record the folder only).
+* birthtime read with the statx(2) syscall via ctypes (Python os.stat has no st_birthtime on Linux, 3.14 included).
+* ZFS dataset per entry comes from /proc/self/mountinfo (st_dev -> dataset); dataset/pool/snapshot properties via zfs get / zpool get (readable without root).
+* Unchanged entries (same ctime/mtime/size/inode) get one tiny UPDATE per scan and no xattr read, so rescans are cheaper than the baseline.
+* A scan that sees nothing never marks everything removed; a vanished path is only marked removed if it really is gone.
+* Baseline writes one summary event instead of one per file; every later change is an individual event.
+* No timer/cron installed yet (offered to David as optional).
