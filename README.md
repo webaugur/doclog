@@ -4,7 +4,8 @@ A local command-line catalogue of every file and folder under ~/Documents on Tow
 and by any bot. Pure Python 3 stdlib + SQLite (WAL, FTS5). No daemon, no dependencies.
 
 * Source: ~/Documents/Grok_Automation/doclog/bin/doclog   (symlinked as ~/.local/bin/doclog)
-* Database: ~/.local/share/doclog/doclog.db   (outside ~/Documents on purpose; override with DOCLOG_DB or --db)
+* Database: ~/Documents/.doclog/doclog.db   (kept with the data, as David asked on Dec 11, 2026; override with DOCLOG_DB or --db).
+  doclog scan never records .doclog or the active database file and its -wal/-shm/-journal sidecars, so the database does not log itself.
 * Why-log: NOTES/why-log.md      Tests: python3 tests/test_doclog.py
 
 ## What it records per entry

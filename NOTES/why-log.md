@@ -12,7 +12,10 @@ process holds the file, not installed, bad for many small writes); JSONL (no ind
 TinyDB/LMDB (key-value, no SQL/FTS, extra dependency); PostgreSQL (daemon, auth, overkill for one machine).
 
 Choices:
-* DB lives in ~/.local/share/doclog/, outside ~/Documents, so writing it never shows up as a new Documents file.
+* DB originally lived in ~/.local/share/doclog/, outside ~/Documents, so writing it never showed up as a new Documents file.
+
+## 2026-12-11 - database moved under Documents (David, t54u)
+David: "I would like to keep the database file under Documents with the data." Moved to ~/Documents/.doclog/doclog.db (default is now <root>/.doclog/doclog.db; DOCLOG_DB/--db still override). The old ~/.local/share/doclog was removed after the move. To keep it from logging itself, scan skips the .doclog folder and the active DB file plus its -wal/-shm/-journal sidecars. Side effect: a ZFS snapshot of Documents now includes the catalogue, and the DB sits in a hidden dot-folder so it stays out of ordinary listings.
 * Walk does not follow symlinks, does not descend into repos or noisy folders (record the folder only).
 * birthtime read with the statx(2) syscall via ctypes (Python os.stat has no st_birthtime on Linux, 3.14 included).
 * ZFS dataset per entry comes from /proc/self/mountinfo (st_dev -> dataset); dataset/pool/snapshot properties via zfs get / zpool get (readable without root).

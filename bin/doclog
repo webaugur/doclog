@@ -9,7 +9,8 @@ import shlex, sqlite3, stat as st, subprocess, sys, time
 
 VERSION = "1.0.0"
 DEFAULT_ROOT = os.path.expanduser("~/Documents")
-DEFAULT_DB = os.path.expanduser("~/.local/share/doclog/doclog.db")
+DEFAULT_DB_REL = os.path.join(".doclog", "doclog.db")  # default: <root>/.doclog/doclog.db (David, Dec 11 2026: keep the DB with the data)
+DB_SIDECAR_SUFFIXES = ("", "-wal", "-shm", "-journal")
 BASELINE_NOTE = "Baseline import of existing ~/Documents"
 
 NOISY_DIRS = {
@@ -478,7 +479,7 @@ def infer_fields(rel, kind, ext, info, link_target, xattrs_json, collapsed):
 
 # ---------------------------------------------------------------- database
 def db_path(a):
-    return getattr(a, "db", None) or os.environ.get("DOCLOG_DB") or DEFAULT_DB
+    return getattr(a, "db", None) or os.environ.get("DOCLOG_DB") or os.path.join(root_path(a), DEFAULT_DB_REL)
 
 
 def root_path(a):
@@ -739,10 +740,25 @@ class Recorder:
         self.write(d, inf, existing)
 
 
+def scan_exclusions(dbfile, root):
+    """Absolute normalised paths that scan must never record: <root>/.doclog and the active DB file
+    plus its -wal/-shm/-journal sidecars, wherever it sits inside the root."""
+    excl = {os.path.normpath(os.path.join(root, ".doclog"))}
+    if dbfile:
+        base = os.path.abspath(os.path.expanduser(dbfile))
+        for suf in DB_SIDECAR_SUFFIXES:
+            full = os.path.normpath(base + suf)
+            excl.add(full)
+            par, name = os.path.split(full)
+            excl.add(os.path.join(os.path.realpath(par), name))
+    return excl
+
+
 class Walker:
-    def __init__(self, rec, root, progress=False):
+    def __init__(self, rec, root, progress=False, dbfile=None):
         self.rec, self.root, self.progress = rec, root, progress
         self.n = 0
+        self.excl = scan_exclusions(dbfile, root)
 
     def run(self):
         rec, root = self.rec, self.root
@@ -762,6 +778,10 @@ class Walker:
                 continue
             for de in it:
                 name = de.name
+                if self.excl:
+                    ap = os.path.normpath(de.path)
+                    if ap in self.excl or os.path.join(os.path.realpath(dpath), name) in self.excl:
+                        continue
                 try:
                     is_link = de.is_symlink()
                     is_dir = (not is_link) and de.is_dir(follow_symlinks=False)
@@ -1146,7 +1166,7 @@ def cmd_scan(a):
                              (t0, root, 1 if a.baseline else 0, actor, note if a.baseline else "")).lastrowid
     rec = Recorder(db, root, actor, scan_id, a.baseline, note, a.dry_run, xattrs=not a.no_xattrs)
     try:
-        Walker(rec, root, progress=sys.stderr.isatty() or a.progress).run()
+        Walker(rec, root, progress=sys.stderr.isatty() or a.progress, dbfile=db_path(a)).run()
         total_seen = sum(rec.stats[k] for k in ("files", "dirs", "symlinks", "other", "repos", "worktrees"))
         active_before = db.execute("SELECT COUNT(*) FROM entries WHERE status='active'").fetchone()[0]
         removed_info = "ok"
@@ -1449,7 +1469,7 @@ def cmd_events(a):
 
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--db", help="database file (default $DOCLOG_DB or ~/.local/share/doclog/doclog.db)")
+    common.add_argument("--db", help="database file (default $DOCLOG_DB or <root>/.doclog/doclog.db)")
     common.add_argument("--root", help="tree to catalogue (default $DOCLOG_ROOT or ~/Documents)")
     common.add_argument("--actor", help="who is running doclog, for the audit log (default $DOCLOG_ACTOR or $USER)")
     ap = argparse.ArgumentParser(prog="doclog", description="Catalogue of who/what/why/where/when for everything under ~/Documents.")

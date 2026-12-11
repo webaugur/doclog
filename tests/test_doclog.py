@@ -280,6 +280,51 @@ class T(unittest.TestCase):
         self.assertEqual(e["origin"], "https://example.org/dl/notes.txt")
         self.assertIn("Books/notes.txt", self.paths("--has-xattr"))
 
+    # ---- DB kept inside the scanned root
+    def test_50_db_inside_root_is_excluded(self):
+        tmp = tempfile.mkdtemp(prefix="doclog-intest-")
+        try:
+            root = os.path.join(tmp, "Documents")
+            os.makedirs(os.path.join(root, "Books"))
+            with open(os.path.join(root, "Books", "a.txt"), "w") as f:
+                f.write("a")
+            def run(*args):
+                env = dict(os.environ); env.pop("DOCLOG_DB", None)
+                r = subprocess.run([sys.executable, DOCLOG, *args, "--root", root], capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, (args, r.stdout, r.stderr))
+                return json.loads(r.stdout) if "--json" in args else r.stdout
+            run("scan", "--baseline", "--json")
+            db = os.path.join(root, ".doclog", "doclog.db")
+            self.assertTrue(os.path.exists(db), "default DB should be <root>/.doclog/doclog.db")
+            st = run("stats", "--json")
+            self.assertEqual(st["db"], db)
+            s1 = run("scan", "--json")["stats"]
+            self.assertEqual((s1["new"], s1["removed"], s1["changed"]), (0, 0, 0))
+            # write something, then rescan: still nothing from .doclog
+            run("add", "Books/a.txt", "--who", "Pictor", "--why", "test", "--json")
+            s2 = run("scan", "--json")["stats"]
+            self.assertEqual((s2["new"], s2["removed"], s2["changed"]), (0, 0, 0))
+            paths = {e["path"] for e in run("list", "--json", "--status", "all", "--limit", "1000")}
+            self.assertFalse([p for p in paths if p == ".doclog" or p.startswith(".doclog/")], paths)
+            self.assertEqual(paths, {"Books", "Books/a.txt"})
+            # DB placed elsewhere inside the root: the file and sidecars are excluded too
+            other = os.path.join(root, "Books", "custom.db")
+            env = dict(os.environ, DOCLOG_DB=other)
+            # putting the DB inside Books changed Books' own mtime once; settle that first
+            for args in (["scan", "--baseline", "--json"], ["scan", "--json"], ["scan", "--json"], ["scan", "--json"]):
+                r = subprocess.run([sys.executable, DOCLOG, *args, "--root", root], capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                stt = json.loads(r.stdout)["stats"]
+            # SQLite creates/removes its -wal/-shm files in that folder, so the folder's own mtime moves;
+            # what matters is that nothing new appears and nothing is removed.
+            self.assertEqual((stt["new"], stt["removed"]), (0, 0))
+            r = subprocess.run([sys.executable, DOCLOG, "list", "--json", "--status", "all", "--limit", "1000", "--root", root],
+                               capture_output=True, text=True, env=env)
+            paths = {e["path"] for e in json.loads(r.stdout)}
+            self.assertFalse([p for p in paths if "custom.db" in p or p.startswith(".doclog")], paths)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
