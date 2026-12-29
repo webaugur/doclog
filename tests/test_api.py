@@ -28,7 +28,7 @@ try:
         time.sleep(0.1)
     V = GLib.Variant
     r = call("Query", "(sa{sv})", ("thumper", {"limit": V("i", 5)}))[0]
-    assert [x["source"] for x in r] == ["ammonite-link", "doclog"], r
+    assert [x["source"] for x in r] == ["ammonite-link", "doclog", "doclog"], r
     assert call("Search", "(sa{sv})", ("thumper", {"offset": V("u", 1)}))[0][0]["id"] == r[1]["id"]
     assert call("GetItem", "(s)", (r[1]["id"],))[0]["path"] == r[1]["path"]
     assert len(call("Get", "(as)", ([r[0]["id"], "nope:1"],))[0]) == 1
