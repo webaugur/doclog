@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh doclog GNOME search index (FTS5 sidecar)
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+# debounce: coalesce bursts of doclog writes
+ExecStartPre=/bin/sleep 3
+ExecStart=@HOME@/.local/bin/doclog-search-reindex -q

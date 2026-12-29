@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Documents (doclog)
+Comment=Search the doclog catalogue of ~/Documents
+Icon=folder-documents
+Exec=nautilus /home/user/Documents
+NoDisplay=true
+Categories=Utility;

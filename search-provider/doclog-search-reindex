@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Build / refresh the sidecar FTS5 index for the doclog GNOME Shell search provider.
+
+Reads doclog.db strictly read-only. Full build -> fts.db.tmp -> atomic os.replace.
+Incremental refresh (default when fts.db exists) replays doclog's append-only events table.
+"""
+import argparse, fcntl, os, sqlite3, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import dlsearch as D
+
+SEL = "SELECT id,path,name,kind,who,what,why,origin,notes,what_src FROM entries "
+INS = "INSERT INTO %s(rowid,name,path,what,why,who,origin,kind,descr) VALUES(?,?,?,?,?,?,?,?,?)"
+MAX_INCR = 20000
+
+
+def max_event(src):
+    return src.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
+
+
+def full_build(verbose):
+    t0 = time.time()
+    tmp = D.FTS + ".tmp"
+    for suf in ("", "-journal", "-wal", "-shm"):
+        try:
+            os.unlink(tmp + suf)
+        except FileNotFoundError:
+            pass
+    src = D.open_src()
+    last_ev = max_event(src)
+    db = sqlite3.connect(tmp)
+    db.execute("PRAGMA journal_mode=OFF")
+    db.execute("PRAGMA synchronous=OFF")
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.execute("PRAGMA cache_size=-262144")
+    D.create_schema(db)
+    n = 0
+    batch = {"A": [], "B": [], "C": []}
+    def flush():
+        for k, rows in batch.items():
+            if rows:
+                db.executemany(INS % D.TABLES[k], rows)
+                rows.clear()
+    db.execute("BEGIN")
+    for r in src.execute(SEL + "WHERE status='active'"):
+        k, row = D.fts_row(r)
+        batch[k].append(row)
+        n += 1
+        if n % 20000 == 0:
+            flush()
+    flush()
+    db.execute("COMMIT")
+    for t in D.TABLES.values():
+        db.execute("INSERT INTO %s(%s) VALUES('optimize')" % (t, t))
+    db.execute("INSERT INTO meta VALUES('schema',?)", (D.SCHEMA_VERSION,))
+    db.execute("INSERT INTO meta VALUES('last_event_id',?)", (str(last_ev),))
+    db.execute("INSERT INTO meta VALUES('built_at',?)", (str(time.time()),))
+    db.execute("INSERT INTO meta VALUES('rows',?)", (str(n),))
+    db.commit()
+    db.execute("PRAGMA journal_mode=DELETE")
+    db.close()
+    os.replace(tmp, D.FTS)
+    if verbose:
+        print("full build: %d rows, %.1fs, %.1f MiB" % (n, time.time() - t0, os.path.getsize(D.FTS) / 1048576))
+
+
+def incremental(verbose):
+    db = sqlite3.connect(D.FTS, timeout=30)
+    db.execute("PRAGMA synchronous=NORMAL")
+    meta = dict(db.execute("SELECT k,v FROM meta").fetchall())
+    if meta.get("schema") != D.SCHEMA_VERSION:
+        db.close()
+        return False
+    src = D.open_src()
+    total = 0
+    while True:
+        last = int(meta["last_event_id"])
+        top = max_event(src)
+        if top <= last:
+            break
+        ids = [r[0] for r in src.execute("SELECT DISTINCT entry_id FROM events WHERE id>? AND id<=? AND entry_id IS NOT NULL", (last, top))]
+        if len(ids) > MAX_INCR:
+            db.close()
+            return False
+        db.execute("BEGIN IMMEDIATE")
+        for i in ids:
+            for t in D.TABLES.values():
+                db.execute("DELETE FROM %s WHERE rowid=?" % t, (i,))
+            r = src.execute(SEL + "WHERE id=? AND status='active'", (i,)).fetchone()
+            if r:
+                k, row = D.fts_row(r)
+                db.execute(INS % D.TABLES[k], row)
+        db.execute("UPDATE meta SET v=? WHERE k='last_event_id'", (str(top),))
+        db.execute("COMMIT")
+        meta["last_event_id"] = str(top)
+        total += len(ids)
+    db.close()
+    if verbose:
+        print("incremental: %d entries refreshed" % total)
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--full", action="store_true", help="force a full rebuild")
+    ap.add_argument("-q", "--quiet", action="store_true")
+    a = ap.parse_args()
+    os.makedirs(D.CACHE, exist_ok=True)
+    lock = open(os.path.join(D.CACHE, "lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if a.full or not os.path.exists(D.FTS) or not incremental(not a.quiet):
+        full_build(not a.quiet)
+
+
+if __name__ == "__main__":
+    main()
