@@ -1,12 +1,46 @@
 """Shared code for the doclog GNOME Shell search provider (sidecar FTS5 index)."""
-import os, re, sqlite3, time
+import argparse, importlib.machinery, importlib.util, json, os, re, shutil, sqlite3, sys, time
+from urllib.parse import quote
 
 HOME = os.path.expanduser("~")
-DOCS = os.path.join(HOME, "Documents")
-SRC = os.environ.get("DOCLOG_DB", os.path.join(DOCS, ".doclog", "doclog.db"))
-CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), "doclog-search")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "doclog-search")
 FTS = os.path.join(CACHE, "fts.db")
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+SLOT_BITS = 40  # rowid = slot << 40 | entry id, so the primary catalogue keeps its own ids
+
+
+def doclog_bin():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.environ.get("DOCLOG_BIN"), os.path.join(here, "..", "bin", "doclog"), os.path.join(here, "doclog")):
+        if p and os.path.isfile(p):
+            return os.path.normpath(p)
+    return shutil.which("doclog") or "/usr/bin/doclog"
+
+
+def load_doclog():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("doclog_cli", doclog_bin())
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def sources():
+    """[(root, db)] for every catalogue that exists, resolved by the same code as the CLI."""
+    m = load_doclog()
+    if os.environ.get("DOCLOG_DB") or os.environ.get("DOCLOG_ROOT"):
+        cats = [m.resolve_catalogue(argparse.Namespace())]
+    else:
+        cats = m.catalogues()
+    return [(c["root"], os.path.abspath(c["db"])) for c in cats if os.path.isfile(c["db"])]
+
+
+def tilde(p):
+    return "~" + p[len(HOME):] if p == HOME or p.startswith(HOME + "/") else p
+
+
+def ro_uri(p):
+    return "file:%s?mode=ro" % quote(os.fsencode(p))
 
 # tier -> (table, score bonus; bm25 is negative, lower = better)
 TIERS = (("A", -5.0), ("B", -1.5), ("C", 0.0))
@@ -24,8 +58,8 @@ def create_schema(c):
     c.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)")
 
 
-def open_src():
-    c = sqlite3.connect("file:%s?mode=ro" % SRC, uri=True, timeout=10)
+def open_src(path):
+    c = sqlite3.connect(ro_uri(path), uri=True, timeout=10)
     c.execute("PRAGMA query_only=ON")
     return c
 
@@ -38,9 +72,10 @@ def tier_of(kind, who, why, what_src):
     return "C"
 
 
-def fts_row(r):
+def fts_row(r, slot=0):
     """r = (id, path, name, kind, who, what, why, origin, notes, what_src)"""
     id_, path, name, kind, who, what, why, origin, notes, what_src = r
+    id_ |= slot << SLOT_BITS
     indexed_what = what if what_src not in ("inferred", "") else ""
     if notes and notes.startswith("Baseline import"):
         notes = ""
@@ -73,6 +108,7 @@ class Searcher:
         self.budget = budget_ms / 1000.0
         self.budget_files = budget_files_ms / 1000.0
         self.cache = {}
+        self.roots = []
 
     def _connect(self):
         try:
@@ -84,12 +120,14 @@ class Searcher:
         if self.conn is None or sig != self.sig:
             if self.conn is not None:
                 self.conn.close()
-            c = sqlite3.connect("file:%s?mode=ro" % FTS, uri=True, timeout=1.0, check_same_thread=False)
+            c = sqlite3.connect(ro_uri(FTS), uri=True, timeout=1.0, check_same_thread=False)
             c.execute("PRAGMA query_only=ON")
             c.execute("PRAGMA mmap_size=268435456")
             c.execute("PRAGMA temp_store=MEMORY")
             c.execute("PRAGMA cache_size=-32768")
             self.conn, self.sig = c, sig
+            row = c.execute("SELECT v FROM meta WHERE k='sources'").fetchone()
+            self.roots = [s[0] for s in json.loads(row[0])] if row else []
             self.cache.clear()
         return self.conn
 
@@ -145,3 +183,8 @@ class Searcher:
             if r:
                 res[i] = r
         return res
+
+    def root_of(self, i):
+        self._connect()
+        slot = int(i[1:]) >> SLOT_BITS
+        return self.roots[slot] if slot < len(self.roots) else None

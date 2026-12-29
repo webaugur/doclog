@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""GNOME Shell SearchProvider2 for Pictor's doclog catalogue (sidecar FTS5 index)."""
-import os, subprocess, sys
+"""GNOME Shell SearchProvider2 for the doclog catalogues (sidecar FTS5 index)."""
+import os, shlex, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import gi
@@ -44,8 +44,10 @@ def metas(ids):
         if not r:
             continue
         name, path, kind, who, why, descr = r
-        parent = os.path.dirname(path)
-        loc = "~/Documents/" + parent if parent else "~/Documents"
+        root = S.root_of(i)
+        if root is None:
+            continue
+        loc = D.tilde(os.path.dirname(os.path.join(root, path)))
         extra = why or (descr if descr and descr not in ("file", "dir") else "") or who
         desc = (loc + " \u2014 " + extra) if extra else loc
         title = name + ("/" if kind in ("dir", "repo", "worktree") else "")
@@ -68,23 +70,36 @@ def spawn(argv):
 
 def activate(i):
     r = S.rows([i]).get(i)
-    if not r:
+    root = S.root_of(i) if r else None
+    if root is None:
         return
-    full = os.path.join(D.DOCS, r[1])
-    if not os.path.exists(full):
+    full = os.path.join(root, r[1])
+    while not os.path.exists(full) and len(full) > len(root):
         full = os.path.dirname(full)
-        while not os.path.isdir(full) and full != D.DOCS:
-            full = os.path.dirname(full)
     spawn(["xdg-open", full])
 
 
 def launch_search(terms):
     q = " ".join(terms).strip()
-    if not q:
-        spawn(["nautilus", D.DOCS])
+    S._connect()
+    roots = list(S.roots)
+    if not roots:
         return
-    cmd = "doclog search --limit 200 -- %s | less -R; true" % " ".join("'%s'" % t.replace("'", "'\\''") for t in q.split())
-    spawn(["ptyxis", "-T", "doclog: " + q, "-x", "bash -lc " + GLib.shell_quote(cmd)])
+    if not q:
+        spawn(["xdg-open", roots[0]])
+        return
+    words = " ".join(shlex.quote(t) for t in q.split())
+    cmd = "{ %s; } | less -R; true" % "; ".join(
+        "echo %s; %s search --root %s --limit 200 -- %s" % (shlex.quote(D.tilde(rt)), shlex.quote(D.doclog_bin()), shlex.quote(rt), words)
+        for rt in roots)
+    if shutil.which("ptyxis"):
+        spawn(["ptyxis", "-T", "doclog: " + q, "-x", "bash -lc " + GLib.shell_quote(cmd)])
+    elif shutil.which("xdg-terminal-exec"):
+        spawn(["xdg-terminal-exec", "bash", "-lc", cmd])
+    elif shutil.which("gnome-terminal"):
+        spawn(["gnome-terminal", "--", "bash", "-lc", cmd])
+    else:
+        spawn(["xdg-open", roots[0]])
 
 
 def on_call(conn, sender, path, iface, method, params, inv):

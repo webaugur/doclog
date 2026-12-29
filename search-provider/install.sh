@@ -13,14 +13,24 @@ chmod +x "$SRC/doclog-search-provider" "$SRC/doclog-search-reindex"
 ln -sfn "$SRC/doclog-search-provider" "$H/.local/bin/doclog-search-provider"
 ln -sfn "$SRC/doclog-search-reindex" "$H/.local/bin/doclog-search-reindex"
 sed "s|@HOME@|$H|g" "$SRC/install/org.local.DoclogSearchProvider.service" > "$H/.local/share/dbus-1/services/org.local.DoclogSearchProvider.service"
-cp "$SRC/install/org.local.DoclogSearchProvider.desktop" "$H/.local/share/applications/"
+sed "s|@HOME@|$H|g" "$SRC/install/org.local.DoclogSearchProvider.desktop" > "$H/.local/share/applications/org.local.DoclogSearchProvider.desktop"
 cp "$SRC/install/org.local.DoclogSearchProvider.ini" "$SP/"
 mkdir -p "$H/.local/share/gnome-shell/search-providers"
 cp "$SRC/install/org.local.DoclogSearchProvider.ini" "$H/.local/share/gnome-shell/search-providers/"
-for u in doclog-search-reindex.path doclog-search-reindex.service; do
-  sed "s|@HOME@|$H|g" "$SRC/install/$u" > "$H/.config/systemd/user/$u"
-done
+sed "s|@HOME@|$H|g" "$SRC/install/doclog-search-reindex.service" > "$H/.config/systemd/user/doclog-search-reindex.service"
+# Watch every configured catalogue.
+python3 - "$SRC" > "$H/.config/systemd/user/doclog-search-reindex.path" <<'PY'
+import argparse, sys
+sys.path.insert(0, sys.argv[1])
+import dlsearch as D
+m = D.load_doclog()
+import os
+cats = [m.resolve_catalogue(argparse.Namespace())] if os.environ.get("DOCLOG_DB") or os.environ.get("DOCLOG_ROOT") else m.catalogues()
+watch = "".join("PathChanged=%s\nPathModified=%s-wal\n" % (c["db"], c["db"]) for c in cats)
+with open(os.path.join(sys.argv[1], "install", "doclog-search-reindex.path")) as f:
+    sys.stdout.write(f.read().replace("@WATCH@\n", watch))
+PY
 systemctl --user daemon-reload
-[ -e "$H/.cache/doclog-search/fts.db" ] || nice -n19 ionice -c3 "$SRC/doclog-search-reindex"
+nice -n19 ionice -c3 "$SRC/doclog-search-reindex"
 systemctl --user enable --now doclog-search-reindex.path
 echo installed

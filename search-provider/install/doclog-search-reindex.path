@@ -1,9 +1,8 @@
 [Unit]
-Description=Watch doclog.db and refresh the GNOME search index
+Description=Watch the doclog catalogues and refresh the GNOME search index
 
 [Path]
-PathChanged=@HOME@/Documents/.doclog/doclog.db
-PathModified=@HOME@/Documents/.doclog/doclog.db-wal
+@WATCH@
 Unit=doclog-search-reindex.service
 
 [Install]

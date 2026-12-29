@@ -4,7 +4,7 @@
 Reads doclog.db strictly read-only. Full build -> fts.db.tmp -> atomic os.replace.
 Incremental refresh (default when fts.db exists) replays doclog's append-only events table.
 """
-import argparse, fcntl, os, sqlite3, sys, time
+import argparse, fcntl, json, os, sqlite3, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import dlsearch as D
@@ -18,7 +18,7 @@ def max_event(src):
     return src.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
 
 
-def full_build(verbose):
+def full_build(srcs, verbose):
     t0 = time.time()
     tmp = D.FTS + ".tmp"
     for suf in ("", "-journal", "-wal", "-shm"):
@@ -26,8 +26,7 @@ def full_build(verbose):
             os.unlink(tmp + suf)
         except FileNotFoundError:
             pass
-    src = D.open_src()
-    last_ev = max_event(src)
+    last = {}
     db = sqlite3.connect(tmp)
     db.execute("PRAGMA journal_mode=OFF")
     db.execute("PRAGMA synchronous=OFF")
@@ -42,18 +41,24 @@ def full_build(verbose):
                 db.executemany(INS % D.TABLES[k], rows)
                 rows.clear()
     db.execute("BEGIN")
-    for r in src.execute(SEL + "WHERE status='active'"):
-        k, row = D.fts_row(r)
-        batch[k].append(row)
-        n += 1
-        if n % 20000 == 0:
-            flush()
+    for slot, (_, path) in enumerate(srcs):
+        src = D.open_src(path)
+        last[slot] = max_event(src)
+        for r in src.execute(SEL + "WHERE status='active'"):
+            k, row = D.fts_row(r, slot)
+            batch[k].append(row)
+            n += 1
+            if n % 20000 == 0:
+                flush()
+        src.close()
     flush()
     db.execute("COMMIT")
     for t in D.TABLES.values():
         db.execute("INSERT INTO %s(%s) VALUES('optimize')" % (t, t))
     db.execute("INSERT INTO meta VALUES('schema',?)", (D.SCHEMA_VERSION,))
-    db.execute("INSERT INTO meta VALUES('last_event_id',?)", (str(last_ev),))
+    db.execute("INSERT INTO meta VALUES('sources',?)", (json.dumps(srcs),))
+    for slot, ev in last.items():
+        db.execute("INSERT INTO meta VALUES(?,?)", ("last_event_id:%d" % slot, str(ev)))
     db.execute("INSERT INTO meta VALUES('built_at',?)", (str(time.time()),))
     db.execute("INSERT INTO meta VALUES('rows',?)", (str(n),))
     db.commit()
@@ -64,20 +69,28 @@ def full_build(verbose):
         print("full build: %d rows, %.1fs, %.1f MiB" % (n, time.time() - t0, os.path.getsize(D.FTS) / 1048576))
 
 
-def incremental(verbose):
+def incremental(srcs, verbose):
     db = sqlite3.connect(D.FTS, timeout=30)
     db.execute("PRAGMA synchronous=NORMAL")
     meta = dict(db.execute("SELECT k,v FROM meta").fetchall())
-    if meta.get("schema") != D.SCHEMA_VERSION:
+    if meta.get("schema") != D.SCHEMA_VERSION or meta.get("sources") != json.dumps(srcs):
         db.close()
         return False
-    src = D.open_src()
     total = 0
-    while True:
-        last = int(meta["last_event_id"])
-        top = max_event(src)
-        if top <= last:
-            break
+    for slot, (_, path) in enumerate(srcs):
+        src = D.open_src(path)
+        key = "last_event_id:%d" % slot
+        last, top = int(meta[key]), max_event(src)
+        if top < last:
+            db.close()
+            return False
+        if top == last:
+            src.close()
+            continue
+        # A baseline writes one summary event, so there is nothing to replay.
+        if src.execute("SELECT 1 FROM events WHERE id>? AND id<=? AND action='baseline'", (last, top)).fetchone():
+            db.close()
+            return False
         ids = [r[0] for r in src.execute("SELECT DISTINCT entry_id FROM events WHERE id>? AND id<=? AND entry_id IS NOT NULL", (last, top))]
         if len(ids) > MAX_INCR:
             db.close()
@@ -85,15 +98,15 @@ def incremental(verbose):
         db.execute("BEGIN IMMEDIATE")
         for i in ids:
             for t in D.TABLES.values():
-                db.execute("DELETE FROM %s WHERE rowid=?" % t, (i,))
+                db.execute("DELETE FROM %s WHERE rowid=?" % t, (i | slot << D.SLOT_BITS,))
             r = src.execute(SEL + "WHERE id=? AND status='active'", (i,)).fetchone()
             if r:
-                k, row = D.fts_row(r)
+                k, row = D.fts_row(r, slot)
                 db.execute(INS % D.TABLES[k], row)
-        db.execute("UPDATE meta SET v=? WHERE k='last_event_id'", (str(top),))
+        db.execute("UPDATE meta SET v=? WHERE k=?", (str(top), key))
         db.execute("COMMIT")
-        meta["last_event_id"] = str(top)
         total += len(ids)
+        src.close()
     db.close()
     if verbose:
         print("incremental: %d entries refreshed" % total)
@@ -105,11 +118,13 @@ def main():
     ap.add_argument("--full", action="store_true", help="force a full rebuild")
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args()
-    os.makedirs(D.CACHE, exist_ok=True)
+    os.makedirs(D.CACHE, mode=0o700, exist_ok=True)
+    os.umask(0o077)
     lock = open(os.path.join(D.CACHE, "lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
-    if a.full or not os.path.exists(D.FTS) or not incremental(not a.quiet):
-        full_build(not a.quiet)
+    srcs = D.sources()
+    if a.full or not os.path.exists(D.FTS) or not incremental(srcs, not a.quiet):
+        full_build(srcs, not a.quiet)
 
 
 if __name__ == "__main__":

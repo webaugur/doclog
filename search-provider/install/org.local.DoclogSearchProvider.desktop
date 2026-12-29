@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Documents (doclog)
-Comment=Search the doclog catalogue of ~/Documents
+Comment=Search the doclog catalogue
 Icon=folder-documents
-Exec=nautilus /home/user/Documents
+Exec=xdg-open @HOME@
 NoDisplay=true
 Categories=Utility;
