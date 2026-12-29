@@ -727,7 +727,11 @@ def git_full_safe(p, stored_json=""):
 SYSTEM_CONFIG = "/etc/doclog/doclog.toml"
 XDG_DIRS = [("DOCUMENTS", "Documents"), ("DESKTOP", "Desktop"), ("DOWNLOAD", "Downloads"),
             ("MUSIC", "Music"), ("PICTURES", "Pictures"), ("VIDEOS", "Videos")]
-TOP_KEYS = {"roots": list, "extra_roots": list, "data_dir": str, "actor": str, "who": str, "scan": dict, "enabled": bool}
+TOP_KEYS = {"roots": list, "extra_roots": list, "data_dir": str, "actor": str, "who": str, "scan": dict, "enabled": bool, "index": dict}
+INDEX_DEFAULTS = {"enabled": True, "watch": True, "interval": 6 * 3600, "debounce": 5, "max_delay": 60,
+                  "max_watches": 20000, "on_battery": True, "baseline_on_battery": False, "live": False,
+                  "legacy": False, "respect_gnome": True}
+INDEX_KEYS = {k: type(v) for k, v in INDEX_DEFAULTS.items()}
 SCAN_KEYS = {"exclude": list, "collapse": list, "hidden": bool, "mounts": str, "zfs": bool,
              "auto_baseline": bool, "batch_size": int,
              "privacy": bool, "xattrs": list, "max_entries": int}
@@ -786,6 +790,8 @@ def _check(table, spec, where):
             raise DoclogError("%s: mounts must be zfs, none or all" % where)
         if table.get("batch_size", 1) < 1:
             raise DoclogError("%s: batch_size must be positive" % where)
+    if spec is INDEX_KEYS and any(isinstance(v, int) and not isinstance(v, bool) and v < 0 for v in table.values()):
+        raise DoclogError("%s: values must not be negative" % where)
 
 
 def read_config_file(path):
@@ -811,6 +817,7 @@ def read_config_file(path):
         raise DoclogError("%s: %s" % (path, e))
     _check(cfg, TOP_KEYS, path)
     _check(cfg.get("scan", {}), SCAN_KEYS, path + " [scan]")
+    _check(cfg.get("index", {}), INDEX_KEYS, path + " [index]")
     for k in ("roots", "extra_roots"):
         for r in cfg.get(k, []):
             if isinstance(r, str):
@@ -833,10 +840,21 @@ def load_config():
         cfg = read_config_file(sysf)
         user = read_config_file(userf)
         scan = dict(cfg.get("scan", {}), **user.get("scan", {}))
+        index = dict(cfg.get("index", {}), **user.get("index", {}))
         cfg.update(user)
         cfg["scan"] = scan
+        cfg["index"] = index
         _CONFIG = cfg
     return _CONFIG
+
+
+def config_files():
+    return (os.environ.get("DOCLOG_SYSTEM_CONFIG") or SYSTEM_CONFIG,
+            os.environ.get("DOCLOG_CONFIG") or os.path.join(xdg_dir("XDG_CONFIG_HOME", ".config"), "doclog", "config.toml"))
+
+
+def index_settings():
+    return dict(INDEX_DEFAULTS, **load_config().get("index", {}))
 
 
 def indexing_enabled():
@@ -1132,6 +1150,7 @@ class Recorder:
         self.safe = None       # scan rules when the catalogue uses default rules
         self.refresh = False   # rebuild unchanged entries after the privacy rules changed
         self.id_floor = 0
+        self.incremental = False
 
     def use(self, cat):
         if cat["rules"] != "legacy":
@@ -1254,7 +1273,7 @@ class Recorder:
 
     def touch(self, existing):
         self.stats["unchanged"] += 1
-        if self.dry:
+        if self.dry or self.incremental:
             return
         self.db.execute("UPDATE entries SET last_scan=?, last_seen=? WHERE id=?", (self.scan_id, now(), existing["id"]))
         self.maybe_commit()
@@ -1397,6 +1416,7 @@ class Walker:
             self.excl.add(os.path.realpath(n))
         self.visited = {}      # default rules: rel -> absolute path of every folder walked
         self.truncated = False
+        self.entered = []      # subfolders walked in full during a shallow walk
 
     def excluded(self, name, rel):
         for g in self.rules["exclude"]:
@@ -1534,6 +1554,8 @@ class Walker:
                                  and old["status"] == "active" and old["inode"] == s["ino"])
                 rec.process(apath, rel, s, "dir")
                 if enter:
+                    if shallow and drel == start:
+                        self.entered.append(rel)
                     stack.append((apath, rel, s["ino"]))
 
     def run(self):
@@ -2242,6 +2264,516 @@ def cmd_forget(a):
         print("  The next scan will record it again unless you exclude it in the config or add a %s file." % IGNORE_MARKER)
 
 
+# ---------------------------------------------------------------- background indexing
+PROVIDER_IDS = ("com.webaugur.Doclog.desktop", "org.local.DoclogSearchProvider.desktop")
+LIVE_ARGS = {"root=live", "rd.live.image", "rd.live.image=1", "rd.live.image=yes", "rd.live.image=true",
+             "rd.live.image=on", "boot=casper", "boot=live"}
+MAX_DIRTY = 500
+
+
+def log(msg):
+    print("doclog: " + msg, file=sys.stderr, flush=True)
+
+
+def system_user(uid=None):
+    uid = os.geteuid() if uid is None else uid
+    lo = 1000
+    m = re.search(r"^\s*UID_MIN\s+(\d+)", read_text("/etc/login.defs") or "", re.M)
+    if m:
+        lo = int(m.group(1))
+    return uid == 0 or uid < lo or 61184 <= uid <= 65535
+
+
+def live_session():
+    for arg in (read_text(os.environ.get("DOCLOG_CMDLINE") or "/proc/cmdline") or "").split():
+        if arg in LIVE_ARGS or arg.startswith(("root=live:", "root=liveiso:")):
+            return True
+    return False
+
+
+def on_battery():
+    """True when a system battery is discharging and no mains or USB supply is online."""
+    base = os.environ.get("DOCLOG_POWER_SUPPLY") or "/sys/class/power_supply"
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return False
+    discharging = False
+    for n in names:
+        get = lambda k: (read_text(os.path.join(base, n, k), 64) or "").strip()
+        if get("scope") == "Device":
+            continue  # a mouse or headset battery
+        kind = get("type")
+        if kind == "Battery":
+            discharging = discharging or get("status") == "Discharging"
+        elif kind and get("online") == "1":
+            return False
+    return discharging
+
+
+def gnome_search_off():
+    schema = "org.gnome.desktop.search-providers"
+    def get(key):
+        try:
+            r = subprocess.run(["gsettings", "get", schema, key], capture_output=True, text=True, timeout=5,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return r.stdout.strip() if r.returncode == 0 else ""
+    if get("disable-external") == "true":
+        return True
+    off = re.findall(r"'([^']+)'", get("disabled"))
+    return any(i in off for i in PROVIDER_IDS)
+
+
+def index_blocked(cfg):
+    """Why background indexing must not run, or None."""
+    if system_user() or os.getuid() == 0:
+        return "not running for root or system users"
+    if not indexing_enabled() or not cfg["enabled"]:
+        return "indexing is turned off in the config"
+    if not cfg["live"] and live_session():
+        return "off in the Live session (set [index] live = true to enable)"
+    if cfg["respect_gnome"] and gnome_search_off():
+        return "search is turned off in GNOME Settings"
+    return None
+
+
+def index_catalogues(cfg):
+    out = []
+    for c in catalogues():
+        if not os.path.isdir(c["root"]):
+            continue
+        if c["rules"] == "legacy":
+            if not cfg["legacy"]:
+                continue
+        else:
+            why = root_refusal(c["root"], c["scan"])
+            if why:
+                log(why)
+                continue
+        out.append(c)
+    return out
+
+
+def last_scan(cat):
+    """(id, finished) of the newest completed scan, or None."""
+    if not os.path.isfile(cat["db"]):
+        return None
+    db = open_db(argparse.Namespace(_cat=cat))
+    try:
+        r = db.execute("SELECT id, finished FROM scans WHERE finished IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+        return (r[0], r[1]) if r else None
+    finally:
+        db.close()
+
+
+class IndexLock:
+    """One background writer at a time."""
+
+    def __enter__(self):
+        import fcntl
+        d = data_dir()
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        _tighten(d, 0o700, True)
+        self.fd = os.open(os.path.join(d, "index.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+def index_root(cat, cfg, force=False):
+    """Full scan of one root if it is due and allowed. Returns True if it scanned."""
+    prev = last_scan(cat)
+    if prev is None and not cat["scan"]["auto_baseline"]:
+        log("%s needs 'doclog scan --baseline' once" % cat["root"])
+        return False
+    if prev and not force and now() - prev[1] < cfg["interval"]:
+        return False
+    if not cfg["baseline_on_battery" if prev is None else "on_battery"] and on_battery():
+        log("postponing the scan of %s while on battery" % cat["root"])
+        return False
+    a = argparse.Namespace(_cat=cat, actor="doclog-index", baseline=False, dry_run=False, note=None,
+                           no_xattrs=False, no_zfs=False, progress=False, json=False)
+    s = scan_one(a, collect=True)["stats"]
+    log("scanned %s: %d new, %d changed, %d removed in %.1fs" % (cat["root"], s["new"], s["changed"], s["removed"], s["seconds"]))
+    return True
+
+
+def update_dirs(cat, rels):
+    """Bring the listed folders up to date. Returns (stats, folders walked)."""
+    root, rules = cat["root"], cat["scan"]
+    db = open_db(argparse.Namespace(_cat=cat))
+    walked = {}
+    try:
+        r = db.execute("SELECT id FROM scans WHERE finished IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+        if not r:
+            return None, walked
+        rec = Recorder(db, root, "doclog-index", r[0]).use(cat)
+        rec.incremental = True
+        nested = nested_roots(root)
+        forgotten = 0
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            full = []
+            for rel in sorted(set(rels)):
+                if any(rel == f or rel.startswith(f + "/") for f in full):
+                    continue
+                w = Walker(rec, root, dbfile=cat["db"], rules=rules, nested=nested, follow_root=True)
+                rs = statx(os.path.realpath(root))
+                if rs is None:
+                    raise DoclogError("root %s is not a readable directory" % root)
+                rec.root_dev = rs["dev"]
+                target = rel
+                while target and not w.reachable(target):
+                    target = os.path.dirname(target)
+                gone = excluded_entries(db, root, rules, keep_annotated=True, under=target or None) if (
+                    target or rel or dir_excluded(rules, root)) else []
+                if gone:
+                    forget_entries(db, "doclog-index", gone, True, r[0])
+                    forgotten += len(gone)
+                    rec.use(cat)
+                w.run_safe(target, shallow=True)
+                walked.update(w.visited)
+                full += w.entered
+                rows = []
+                for d in w.visited:
+                    rows += db.execute("SELECT id,path FROM entries WHERE parent=? AND status='active'", (d,)).fetchall()
+                for f in w.entered:
+                    rows += db.execute("SELECT id,path FROM entries WHERE path>=? AND path<? AND status='active'",
+                                       (f + "/", f + "0")).fetchall()
+                done = set()
+                for row in rows:
+                    if row["id"] in done or os.path.lexists(os.path.join(root, row["path"])):
+                        continue
+                    done.add(row["id"])
+                    victims = [row] + db.execute("SELECT id,path FROM entries WHERE path>=? AND path<? AND status='active'",
+                                                 (row["path"] + "/", row["path"] + "0")).fetchall()
+                    for v in victims:
+                        done.add(v["id"])
+                        rec.stats["removed"] += 1
+                        db.execute("UPDATE entries SET status='removed', removed_at=? WHERE id=?", (now(), v["id"]))
+                        add_event(db, "doclog-index", "removed", v["id"], v["path"], None, r[0])
+                        rec.maybe_commit()
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        if forgotten:
+            scrub(db)
+        rec.stats["forgotten"] = forgotten
+        return rec.stats, walked
+    finally:
+        db.close()
+
+
+def cmd_index(a):
+    cfg = index_settings()
+    why = index_blocked(cfg)
+    if why:
+        log(why)
+        return
+    cats = index_catalogues(cfg)
+    if not cats:
+        log("no roots to index in the background")
+        return
+    failed = False
+    with IndexLock():
+        for c in cats:
+            try:
+                index_root(c, cfg, a.force)
+            except (DoclogError, sqlite3.Error, OSError) as e:
+                log("%s: %s" % (c["root"], e))
+                failed = True
+        if any(os.path.isfile(c["db"]) for c in cats) and not refresh_sidecar():
+            failed = True
+    if failed:
+        raise DoclogError("background indexing did not finish cleanly")
+
+
+IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO = 0x2, 0x8, 0x40, 0x80
+IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF = 0x100, 0x200, 0x400, 0x800
+IN_Q_OVERFLOW, IN_IGNORED, IN_ONLYDIR, IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_ISDIR = (
+    0x4000, 0x8000, 0x1000000, 0x2000000, 0x4000000, 0x40000000)
+WATCH_MASK = (IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF |
+              IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK)
+
+
+class Inotify:
+    def __init__(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self.libc = libc
+        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+
+    def add(self, path, mask=WATCH_MASK):
+        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(path), mask)
+        if wd < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e), path)
+        return wd
+
+    def rm(self, wd):
+        self.libc.inotify_rm_watch(self.fd, wd)
+
+    def read(self):
+        import struct
+        out = []
+        while True:
+            try:
+                buf = os.read(self.fd, 65536)
+            except BlockingIOError:
+                return out
+            i = 0
+            while i + 16 <= len(buf):
+                wd, mask, _, n = struct.unpack_from("iIII", buf, i)
+                name = os.fsdecode(buf[i + 16:i + 16 + n].rstrip(b"\0"))
+                out.append((wd, mask, name))
+                i += 16 + n
+            if len(out) > 20000:
+                return out
+
+    def close(self):
+        os.close(self.fd)
+
+
+def watch_budget(cfg):
+    """Use at most a quarter of the per-user inotify limit, leaving the rest to other programs."""
+    try:
+        limit = int((read_text("/proc/sys/fs/inotify/max_user_watches", 32) or "8192").strip())
+    except ValueError:
+        limit = 8192
+    return min(cfg["max_watches"], max(limit // 4, 1))
+
+
+class _Lister:
+    """Stands in for a Recorder so a Walker can list the folders a scan would enter."""
+
+    def __init__(self):
+        self.mounts = load_mountinfo()
+        self.stats = {"errors": 0, "skipped_junk": 0}
+        self.root_dev = None
+        self.db = None
+
+    def dataset_for(self, dev):
+        return ""
+
+    def process(self, *args, **kw):
+        pass
+
+
+class Watcher:
+    def __init__(self, cfg, cats, ino):
+        self.cfg, self.cats, self.ino = cfg, cats, ino
+        self.budget = watch_budget(cfg)
+        self.wds = {}        # wd -> (index of cat, rel)
+        self.by_rel = {}
+        self.aux = {}        # wd -> ("db" | "config", names)
+        self.dirty = {}      # cat index -> set of rels
+        self.full = set()
+        self.sidecar = False
+        self.reload = False
+        self.exhausted = False
+        self.waiting = set()  # roots without a finished first scan
+
+    def watch(self, i, rel, path):
+        if (i, rel) in self.by_rel:
+            return
+        if len(self.wds) >= self.budget:
+            self.give_up()
+            return
+        try:
+            wd = self.ino.add(path if rel else os.path.realpath(path))
+        except OSError as e:
+            if e.errno == 28:  # ENOSPC: the system-wide per-user limit
+                self.give_up()
+            return
+        self.wds[wd] = (i, rel)
+        self.by_rel[(i, rel)] = wd
+
+    def give_up(self):
+        if not self.exhausted:
+            self.exhausted = True
+            log("inotify watch limit (%d) reached; the periodic scan covers the remaining folders" % self.budget)
+
+    def unwatch_tree(self, i, rel):
+        for (j, r), wd in list(self.by_rel.items()):
+            if j == i and (r == rel or r.startswith(rel + "/")):
+                del self.by_rel[(j, r)]
+                self.wds.pop(wd, None)
+                self.ino.rm(wd)
+
+    def watch_root(self, i):
+        c = self.cats[i]
+        if c["rules"] == "legacy":
+            return
+        w = Walker(_Lister(), c["root"], dbfile=c["db"], rules=c["scan"], nested=nested_roots(c["root"]))
+        try:
+            w.run_safe()
+        except DoclogError as e:
+            log(str(e))
+            return
+        for rel, path in sorted(w.visited.items(), key=lambda x: (x[0].count("/") + bool(x[0]), x[0])):
+            self.watch(i, rel, path)
+
+    def watch_aux(self, path, kind):
+        d, name = os.path.split(os.path.abspath(path))
+        try:
+            wd = self.ino.add(os.path.realpath(d), IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR)
+        except OSError:
+            return
+        self.aux.setdefault(wd, (kind, set()))[1].add(name)
+
+    def setup(self):
+        for i, c in enumerate(self.cats):
+            if last_scan(c) is None:
+                self.waiting.add(i)
+            self.watch_root(i)
+            self.watch_aux(c["db"], "db")
+        for f in config_files():
+            self.watch_aux(f, "config")
+        log("watching %d folders" % len(self.wds))
+
+    def pending(self):
+        return bool(self.dirty or self.full or self.sidecar or self.reload)
+
+    def handle(self, events):
+        for wd, mask, name in events:
+            if mask & IN_Q_OVERFLOW:
+                self.full.update(range(len(self.cats)))
+                continue
+            if wd in self.aux:
+                kind, names = self.aux[wd]
+                if kind == "config" and name in names:
+                    self.reload = True
+                elif kind == "db" and (name in names or (name.endswith("-wal") and name[:-4] in names)):
+                    self.sidecar = True
+                continue
+            hit = self.wds.get(wd)
+            if not hit:
+                continue
+            i, rel = hit
+            if mask & IN_IGNORED:
+                del self.wds[wd]
+                self.by_rel.pop(hit, None)
+                continue
+            if mask & (IN_DELETE_SELF | IN_MOVE_SELF):
+                if not rel:
+                    continue
+                self.unwatch_tree(i, rel)
+                self.dirty.setdefault(i, set()).add(os.path.dirname(rel))
+                continue
+            child = rel + "/" + name if rel else name
+            if name != IGNORE_MARKER and (classify_name(name, bool(mask & IN_ISDIR)) == "junk"
+                                          or name_excluded(self.cats[i]["scan"], name, child)):
+                continue
+            if mask & IN_ISDIR and mask & (IN_MOVED_FROM | IN_DELETE):
+                self.unwatch_tree(i, child)
+            self.dirty.setdefault(i, set()).add(rel)
+
+    def flush(self):
+        dirty, full, self.dirty, self.full = self.dirty, self.full, {}, set()
+        self.sidecar = False
+        with IndexLock():
+            for i in sorted(self.waiting):
+                if last_scan(self.cats[i]) is not None:
+                    self.waiting.discard(i)
+                    self.watch_root(i)
+            for i in sorted(set(dirty) | full):
+                c = self.cats[i]
+                rels = dirty.get(i, set())
+                try:
+                    if last_scan(c) is None:
+                        continue  # the first scan belongs to doclog-index.service
+                    if i in full or len(rels) > MAX_DIRTY:
+                        if index_root(c, self.cfg, force=True):
+                            for (j, r) in [k for k in self.by_rel if k[0] == i]:
+                                wd = self.by_rel.pop((j, r))
+                                self.wds.pop(wd, None)
+                                self.ino.rm(wd)
+                            self.exhausted = False
+                            self.watch_root(i)
+                        continue
+                    stats, walked = update_dirs(c, rels)
+                    if stats is None:
+                        continue
+                    for rel, path in walked.items():
+                        self.watch(i, rel, path)
+                    if any(stats[k] for k in ("new", "removed", "reappeared", "forgotten")):
+                        log("updated %s: %d new, %d removed" % (c["root"], stats["new"], stats["removed"]))
+                except (DoclogError, sqlite3.Error, OSError) as e:
+                    log("%s: %s" % (c["root"], e))
+            if any(os.path.isfile(c["db"]) for c in self.cats):
+                refresh_sidecar()
+        # Drop the database events caused by our own writes.
+        self.handle([e for e in self.ino.read() if not (e[0] in self.aux and self.aux[e[0]][0] == "db")])
+
+
+def cmd_watch(a):
+    global _CONFIG
+    import select, signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    batches = 0
+    while True:
+        _CONFIG = None
+        cfg = index_settings()
+        why = index_blocked(cfg)
+        if why or not cfg["watch"]:
+            log(why or "watching is turned off in the config")
+            return
+        cats = index_catalogues(cfg)
+        if not cats:
+            log("no roots to watch")
+            return
+        for c in cats:
+            d = os.path.dirname(os.path.abspath(c["db"]))
+            if c["rules"] != "legacy":
+                os.makedirs(d, mode=0o700, exist_ok=True)
+        try:
+            ino = Inotify()
+        except (OSError, AttributeError) as e:
+            log("inotify unavailable (%s); relying on the periodic scan" % e)
+            return
+        w = Watcher(cfg, cats, ino)
+        try:
+            w.setup()
+            first = last = None
+            while True:
+                timeout = None
+                if w.pending():
+                    t = time.monotonic()
+                    if first is None:
+                        first = last = t
+                    timeout = max(0.0, min(last + cfg["debounce"], first + cfg["max_delay"]) - t)
+                ready = select.select([ino.fd], [], [], timeout)[0]
+                if ready:
+                    w.handle(ino.read())
+                    last = time.monotonic()
+                    if first is not None and last - first < cfg["max_delay"]:
+                        continue
+                    if first is None:
+                        continue
+                if w.pending():
+                    if cfg["respect_gnome"] and gnome_search_off():
+                        log("search is turned off in GNOME Settings")
+                        return
+                    w.flush()
+                    first = last = None
+                    batches += 1
+                    if a.max_batches and batches >= a.max_batches:
+                        return
+                    if w.reload:
+                        break
+        finally:
+            ino.close()
+
+
 def fts_query(q):
     toks = shlex.split(q)
     if not toks:
@@ -2573,6 +3105,14 @@ def build_parser():
     sp.add_argument("--force", action="store_true", help="allow this on a 1.0-style catalogue")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_forget)
+
+    sp = sub.add_parser("index", help="background scan of every root that is due, then refresh the search index")
+    sp.add_argument("--force", action="store_true", help="scan even if the last scan is recent")
+    sp.set_defaults(fn=cmd_index)
+
+    sp = sub.add_parser("watch", help="keep catalogues current from inotify events")
+    sp.add_argument("--max-batches", type=int, default=0, help=argparse.SUPPRESS)
+    sp.set_defaults(fn=cmd_watch)
 
     sp = sub.add_parser("roots", help="show the configured roots and their databases")
     sp.add_argument("--json", action="store_true")

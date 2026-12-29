@@ -1,0 +1,15 @@
+[Unit]
+Description=doclog background indexing
+ConditionUser=!@system
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/doclog index
+Nice=19
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX

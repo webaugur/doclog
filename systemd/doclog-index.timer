@@ -1,0 +1,14 @@
+[Unit]
+Description=Periodic doclog indexing
+ConditionUser=!@system
+
+[Timer]
+# Fires hourly; doclog index only rescans roots older than [index] interval (6 h),
+# so a first scan postponed on battery is retried within the hour.
+OnStartupSec=3min
+OnUnitInactiveSec=1h
+RandomizedDelaySec=5min
+Unit=doclog-index.service
+
+[Install]
+WantedBy=timers.target

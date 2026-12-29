@@ -1,0 +1,21 @@
+[Unit]
+Description=doclog live updates from inotify
+ConditionUser=!@system
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/doclog watch
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=2
+Nice=19
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=default.target
