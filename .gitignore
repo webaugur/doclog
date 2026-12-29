@@ -1,1 +1,13 @@
 __pycache__/
+*.pyc
+
+# databases, indexes, logs and build output
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+.doclog/
+*.log
+*.deb

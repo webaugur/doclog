@@ -57,3 +57,7 @@ New repos are picked up by scan automatically; annotate them with doclog annotat
 * Baseline who/what are guesses (repo author, file type); "unannotated" means nobody confirmed them.
 * Scans never follow symlinks and never cross onto non-ZFS mounts. Always run big scans under: nice -n19 ionice -c3.
 * No timer is installed; run doclog scan by hand (or add a systemd user timer later).
+
+## License
+Copyright (C) 2026 David Norris.
+GPL-3.0-or-later: GNU General Public License version 3 or (at your option) any later version. See LICENSE.
