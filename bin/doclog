@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""doclog - who/what/why/where/when catalogue of everything added under ~/Documents.
+"""doclog - who/what/why/where/when catalogue of the files under a user's folders.
 
 Zero third-party dependencies: Python 3 stdlib + SQLite (WAL + FTS5).
 See README.md next to this file (../README.md) for the full manual.
@@ -7,9 +7,9 @@ See README.md next to this file (../README.md) for the full manual.
 import argparse, base64, csv, ctypes, datetime as dt, fnmatch, grp, json, os, pwd, re
 import shlex, sqlite3, stat as st, subprocess, sys, time
 
-VERSION = "1.0.0"
-DEFAULT_ROOT = os.path.expanduser("~/Documents")
-DEFAULT_DB_REL = os.path.join(".doclog", "doclog.db")  # default: <root>/.doclog/doclog.db (David, Dec 11 2026: keep the DB with the data)
+VERSION = "1.1.0.dev0"
+DEFAULT_ROOT = os.path.expanduser("~/Documents")  # fallback for an ad-hoc --db with no roots
+DEFAULT_DB_REL = os.path.join(".doclog", "doclog.db")  # doclog 1.0 location, kept with the data
 DB_SIDECAR_SUFFIXES = ("", "-wal", "-shm", "-journal")
 BASELINE_NOTE = "Baseline import of existing ~/Documents"
 
@@ -152,7 +152,7 @@ def now():
 
 def actor_name(a=None):
     v = getattr(a, "actor", None) if a is not None else None
-    return v or os.environ.get("DOCLOG_ACTOR") or os.environ.get("USER") or "unknown"
+    return v or os.environ.get("DOCLOG_ACTOR") or load_config().get("actor") or os.environ.get("USER") or "unknown"
 
 
 def fmt_ts(ts, fmt="%Y-%m-%d %H:%M:%S"):
@@ -478,19 +478,258 @@ def infer_fields(rel, kind, ext, info, link_target, xattrs_json, collapsed):
 
 
 # ---------------------------------------------------------------- database
+# ---------------------------------------------------------------- configuration and catalogues
+SYSTEM_CONFIG = "/etc/doclog/doclog.toml"
+XDG_DIRS = [("DOCUMENTS", "Documents"), ("DESKTOP", "Desktop"), ("DOWNLOAD", "Downloads"),
+            ("MUSIC", "Music"), ("PICTURES", "Pictures"), ("VIDEOS", "Videos")]
+TOP_KEYS = {"roots": list, "extra_roots": list, "data_dir": str, "actor": str, "who": str, "scan": dict}
+SCAN_KEYS = {"exclude": list, "collapse": list, "hidden": bool, "mounts": str, "zfs": bool,
+             "auto_baseline": bool, "batch_size": int}
+ROOT_KEYS = {"path": str, "db": str, "rules": str, "scan": dict}
+# "legacy" reproduces doclog 1.0. "default" is for new catalogues.
+RULES = {
+    "legacy": {"exclude": [], "collapse": [], "hidden": True, "mounts": "zfs", "zfs": True,
+               "auto_baseline": False, "batch_size": 2000},
+    "default": {"exclude": [], "collapse": [], "hidden": False, "mounts": "zfs", "zfs": True,
+                "auto_baseline": True, "batch_size": 2000},
+}
+_CONFIG = None
+
+
+def home_dir():
+    return os.path.abspath(os.path.expanduser("~"))
+
+
+def xdg_dir(var, fallback):
+    v = os.environ.get(var, "")
+    return os.path.normpath(v) if os.path.isabs(v) else os.path.join(home_dir(), fallback)
+
+
+def expand_path(p):
+    p = os.path.expanduser(os.path.expandvars(p))
+    if not os.path.isabs(p):
+        raise DoclogError("config path %r must be absolute or start with ~" % p)
+    return os.path.normpath(p)
+
+
+def tilde(p):
+    h = home_dir()
+    if p == h:
+        return "~"
+    return "~" + p[len(h):] if p.startswith(h.rstrip("/") + "/") else p
+
+
+def _check(table, spec, where):
+    for k, v in table.items():
+        if k not in spec:
+            raise DoclogError("%s: unknown key %r" % (where, k))
+        if not isinstance(v, spec[k]) or (spec[k] is int and isinstance(v, bool)):
+            raise DoclogError("%s: %r has the wrong type" % (where, k))
+    for k in ("exclude", "collapse"):
+        if k in table and spec is SCAN_KEYS and not all(isinstance(x, str) for x in table[k]):
+            raise DoclogError("%s: %r must be a list of strings" % (where, k))
+    if spec is SCAN_KEYS:
+        if table.get("mounts", "zfs") not in ("zfs", "none", "all"):
+            raise DoclogError("%s: mounts must be zfs, none or all" % where)
+        if table.get("batch_size", 1) < 1:
+            raise DoclogError("%s: batch_size must be positive" % where)
+
+
+def read_config_file(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise DoclogError("cannot read %s: %s" % (path, e))
+    try:
+        import tomllib
+    except ImportError:
+        raise DoclogError("reading %s needs Python 3.11 or later" % path)
+    try:
+        cfg = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise DoclogError("%s: %s" % (path, e))
+    _check(cfg, TOP_KEYS, path)
+    _check(cfg.get("scan", {}), SCAN_KEYS, path + " [scan]")
+    for k in ("roots", "extra_roots"):
+        for r in cfg.get(k, []):
+            if isinstance(r, str):
+                continue
+            if not isinstance(r, dict) or "path" not in r:
+                raise DoclogError("%s: each entry of %s needs a path" % (path, k))
+            _check(r, ROOT_KEYS, path + " " + k)
+            _check(r.get("scan", {}), SCAN_KEYS, path + " " + k + ".scan")
+            if r.get("rules", "default") not in RULES:
+                raise DoclogError("%s: rules must be legacy or default" % path)
+    return cfg
+
+
+def load_config():
+    """System config overridden key by key by the user config."""
+    global _CONFIG
+    if _CONFIG is None:
+        sysf = os.environ.get("DOCLOG_SYSTEM_CONFIG") or SYSTEM_CONFIG
+        userf = os.environ.get("DOCLOG_CONFIG") or os.path.join(xdg_dir("XDG_CONFIG_HOME", ".config"), "doclog", "config.toml")
+        cfg = read_config_file(sysf)
+        user = read_config_file(userf)
+        scan = dict(cfg.get("scan", {}), **user.get("scan", {}))
+        cfg.update(user)
+        cfg["scan"] = scan
+        _CONFIG = cfg
+    return _CONFIG
+
+
+def xdg_user_dirs():
+    """[(key, path)] from user-dirs.dirs, Documents first. Folders set to $HOME are disabled."""
+    h = home_dir()
+    conf = {}
+    txt = read_text(os.path.join(xdg_dir("XDG_CONFIG_HOME", ".config"), "user-dirs.dirs")) or ""
+    for line in txt.splitlines():
+        m = re.match(r'\s*XDG_([A-Z]+)_DIR\s*=\s*"(.*)"\s*$', line)
+        if not m:
+            continue
+        v = m.group(2)
+        if v == "$HOME" or v.startswith("$HOME/"):
+            v = h + v[5:]
+        if os.path.isabs(v):
+            conf[m.group(1)] = os.path.normpath(v)
+    out = []
+    for key, dflt in XDG_DIRS:
+        p = conf.get(key, os.path.join(h, dflt))
+        if p != h and p not in [q for _, q in out]:
+            out.append((key, p))
+    return out
+
+
+def data_dir():
+    d = load_config().get("data_dir")
+    return expand_path(d) if d else os.path.join(xdg_dir("XDG_DATA_HOME", ".local/share"), "doclog")
+
+
+def managed_db(root):
+    import hashlib
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(root)).strip("-.") or "root"
+    return os.path.join(data_dir(), "%s-%s.db" % (slug, hashlib.sha256(os.fsencode(root)).hexdigest()[:10]))
+
+
+def make_catalogue(root, db, rules, scan=None):
+    s = dict(RULES[rules])
+    s.update(load_config().get("scan", {}))
+    s.update(scan or {})
+    return {"root": root, "db": db, "rules": rules, "scan": s}
+
+
+def _catalogue_for(entry):
+    e = {"path": entry} if isinstance(entry, str) else entry
+    root = expand_path(e["path"])
+    inside = os.path.join(root, DEFAULT_DB_REL)
+    legacy = os.path.isfile(inside)
+    rules = e.get("rules") or ("legacy" if legacy else "default")
+    if "db" in e:
+        db = expand_path(e["db"])
+    elif legacy:
+        db = inside
+    else:
+        db = managed_db(root)
+    return make_catalogue(root, db, rules, e.get("scan"))
+
+
+def catalogues():
+    """Configured catalogues, primary first."""
+    cfg = load_config()
+    legacy_root = os.path.join(home_dir(), "Documents")
+    if "roots" in cfg:
+        entries = list(cfg["roots"])
+    elif os.path.isfile(os.path.join(legacy_root, DEFAULT_DB_REL)):
+        entries = [legacy_root]  # a doclog 1.0 install keeps exactly its one root
+    else:
+        dirs = xdg_user_dirs()
+        entries = [p for k, p in dirs if k == "DOCUMENTS" or os.path.isdir(p)]
+    out, seen = [], set()
+    for e in entries + list(cfg.get("extra_roots", [])):
+        c = _catalogue_for(e)
+        if c["root"] not in seen:
+            seen.add(c["root"])
+            out.append(c)
+    return out
+
+
+def _same(a, b):
+    return os.path.abspath(a) == os.path.abspath(b) or os.path.realpath(a) == os.path.realpath(b)
+
+
+def _owner(cats, path):
+    """The deepest catalogue containing path."""
+    par, base = os.path.split(os.path.abspath(path))
+    forms = (os.path.abspath(path), os.path.join(os.path.realpath(par), base))
+    best = None
+    for c in cats:
+        for rt in (c["root"], os.path.realpath(c["root"])):
+            if any(rel_of(rt, f) for f in forms):
+                if best is None or len(c["root"]) > len(best["root"]):
+                    best = c
+    return best
+
+
+def resolve_catalogue(a):
+    c = getattr(a, "_cat", None)
+    if c is not None:
+        return c
+    db = getattr(a, "db", None) or os.environ.get("DOCLOG_DB") or None
+    r = getattr(a, "root", None) or os.environ.get("DOCLOG_ROOT") or None
+    cats = catalogues()
+    if r:
+        root = os.path.abspath(os.path.expanduser(r))
+        hit = next((x for x in cats if _same(x["root"], root)), None)
+        if hit and (not db or _same(db, hit["db"])):
+            c = dict(hit, root=root, db=db or hit["db"])
+        else:
+            c = make_catalogue(root, db or os.path.join(root, DEFAULT_DB_REL), "legacy")
+    elif db:
+        hit = next((x for x in cats if _same(x["db"], db)), None)
+        if hit:
+            c = dict(hit, db=db)
+        else:
+            c = make_catalogue(cats[0]["root"] if cats else DEFAULT_ROOT, db, "legacy")
+    else:
+        if not cats:
+            raise DoclogError("no folders to catalogue: set roots in %s or pass --root"
+                              % os.path.join(xdg_dir("XDG_CONFIG_HOME", ".config"), "doclog", "config.toml"))
+        c = cats[0]
+        arg = getattr(a, "path", None) or getattr(a, "target", None)
+        if arg and len(cats) > 1:
+            if os.path.isabs(arg):
+                c = _owner(cats, arg) or c
+            elif not arg.isdigit() and os.path.lexists(arg):
+                here = _owner(cats, arg)
+                if here is not None and _owner(cats, os.path.join(os.getcwd(), "x")) is here:
+                    c = here
+    a._cat = c
+    return c
+
+
+def scan_rules(a):
+    return resolve_catalogue(a)["scan"]
+
+
 def db_path(a):
-    return getattr(a, "db", None) or os.environ.get("DOCLOG_DB") or os.path.join(root_path(a), DEFAULT_DB_REL)
+    return resolve_catalogue(a)["db"]
 
 
 def root_path(a):
-    r = getattr(a, "root", None) or os.environ.get("DOCLOG_ROOT") or DEFAULT_ROOT
-    return os.path.abspath(os.path.expanduser(r))
+    return resolve_catalogue(a)["root"]
 
 
 def open_db(a):
-    p = db_path(a)
+    c = resolve_catalogue(a)
+    p = c["db"]
     d = os.path.dirname(os.path.abspath(p))
-    os.makedirs(d, exist_ok=True)
+    managed = c["rules"] != "legacy"
+    os.makedirs(d, mode=0o700 if managed else 0o777, exist_ok=True)
+    if managed and not os.path.exists(p):
+        os.close(os.open(p, os.O_CREAT | os.O_WRONLY, 0o600))
     db = sqlite3.connect(p, timeout=5.0, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=5000")
@@ -499,6 +738,12 @@ def open_db(a):
     db.execute("PRAGMA temp_store=MEMORY")
     db.executescript(SCHEMA)
     db.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('schema','1')")
+    if managed:
+        db.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('root',?)", (c["root"],))
+        stored = db.execute("SELECT v FROM meta WHERE k='root'").fetchone()[0]
+        if not _same(stored, c["root"]):
+            db.close()
+            raise DoclogError("%s belongs to %s, not %s" % (p, stored, c["root"]))
     return db
 
 
@@ -523,7 +768,7 @@ def resolve_rel(a, root, arg, must_exist=False):
     else:
         cands.append(os.path.abspath(arg))
         cands.append(os.path.abspath(os.path.join(root, arg)))
-    # also compare via realpath of the parent (handles /Documents/user vs ~/Documents)
+    # also compare via realpath of the parent (handles a root reached through a symlink)
     rr = os.path.realpath(root)
     for c in list(cands):
         par, base = os.path.split(c)
@@ -590,6 +835,8 @@ class Recorder:
         self.new_sample, self.removed_sample = [], []
         self.writes = 0
         self.seen = set() if dry else None
+        self.batch = 2000
+        self.batch_t = time.monotonic()
 
     def dataset_for(self, dev):
         m = self.mounts.get(dev)
@@ -602,9 +849,11 @@ class Recorder:
         if self.dry:
             return
         self.writes += 1
-        if self.writes % 20000 == 0:
+        if self.writes % self.batch == 0 or (self.writes % 50 == 0 and time.monotonic() - self.batch_t > 1.0):
             self.db.execute("COMMIT")
+            time.sleep(0.02)  # let a waiting writer (doclog add) take the lock
             self.db.execute("BEGIN IMMEDIATE")
+            self.batch_t = time.monotonic()
 
     def build(self, abspath, rel, s, kind, collapsed="", info=None, stored_git=""):
         name = os.path.basename(rel)
@@ -755,14 +1004,30 @@ def scan_exclusions(dbfile, root):
 
 
 class Walker:
-    def __init__(self, rec, root, progress=False, dbfile=None):
+    def __init__(self, rec, root, progress=False, dbfile=None, rules=None, nested=(), follow_root=False):
         self.rec, self.root, self.progress = rec, root, progress
         self.n = 0
         self.excl = scan_exclusions(dbfile, root)
+        self.rules = rules or RULES["legacy"]
+        self.follow_root = follow_root
+        for n in nested:
+            self.excl.add(os.path.normpath(n))
+            self.excl.add(os.path.realpath(n))
+
+    def excluded(self, name, rel):
+        for g in self.rules["exclude"]:
+            g = g.rstrip("/")
+            if fnmatch.fnmatchcase(rel if "/" in g else name, g.lstrip("/")):
+                return True
+        return False
+
+    def crosses(self, m):
+        mode = self.rules["mounts"]
+        return mode == "all" or (mode == "zfs" and bool(m) and m[0] == "zfs")
 
     def run(self):
         rec, root = self.rec, self.root
-        rs = statx(root)
+        rs = statx(os.path.realpath(root) if self.follow_root else root)
         if rs is None or not st.S_ISDIR(rs["mode"]):
             raise DoclogError("root %s is not a readable directory" % root)
         rec.root_dev = rs["dev"]
@@ -794,6 +1059,11 @@ class Walker:
                     continue
                 apath = de.path
                 rel = (drel + "/" + name) if drel else name
+                if (not self.rules["hidden"] and name.startswith(".")) or (self.rules["exclude"] and self.excluded(name, rel)):
+                    rec.stats["skipped_excluded"] = rec.stats.get("skipped_excluded", 0) + 1
+                    continue
+                if is_dir and not cls and any(fnmatch.fnmatchcase(name, g) for g in self.rules["collapse"]):
+                    cls = "noisy"
                 s = statx(apath)
                 if s is None:
                     rec.stats["errors"] += 1
@@ -815,7 +1085,7 @@ class Walker:
                         continue
                     if s["dev"] != rec.root_dev:
                         m = rec.mounts.get(s["dev"])
-                        if not m or m[0] != "zfs":
+                        if not self.crosses(m):
                             rec.process(apath, rel, s, "dir", collapsed="mount:%s" % (m[0] if m else "?"))
                             continue
                     rec.process(apath, rel, s, "dir")
@@ -1065,7 +1335,7 @@ def cmd_add(a):
     if info:
         kind = info["kind"]
     d, inf = rec.build(ap, rel, s, kind, collapsed, info)
-    who = a.who or os.environ.get("DOCLOG_WHO") or ""
+    who = a.who or os.environ.get("DOCLOG_WHO") or load_config().get("who") or ""
     db.execute("BEGIN IMMEDIATE")
     try:
         eid = rec.write(d, inf, existing)
@@ -1151,13 +1421,50 @@ def cmd_annotate(a):
 
 
 def cmd_scan(a):
+    if not getattr(a, "all", False):
+        return scan_one(a)
+    if a.db or a.root or os.environ.get("DOCLOG_DB") or os.environ.get("DOCLOG_ROOT"):
+        raise DoclogError("--all cannot be combined with --db, --root, DOCLOG_DB or DOCLOG_ROOT")
+    outs = []
+    for c in catalogues():
+        if not os.path.isdir(c["root"]):
+            print("doclog: skipping missing root %s" % c["root"], file=sys.stderr)
+            continue
+        b = argparse.Namespace(**vars(a))
+        b._cat = c
+        outs.append(scan_one(b, collect=a.json))
+    if a.json:
+        emit_json(outs)
+
+
+def cmd_roots(a):
+    cats = catalogues()
+    rows = [{"root": c["root"], "db": c["db"], "rules": c["rules"], "primary": i == 0,
+             "exists": os.path.isfile(c["db"]), "scan": c["scan"]} for i, c in enumerate(cats)]
+    if a.json:
+        emit_json(rows)
+        return
+    for r in rows:
+        print("%s %s -> %s [%s%s]" % ("*" if r["primary"] else " ", r["root"], r["db"], r["rules"], "" if r["exists"] else ", not created"))
+
+
+def scan_one(a, collect=False):
+    cat = resolve_catalogue(a)
+    rules = cat["scan"]
+    managed = cat["rules"] != "legacy"
     root = root_path(a)
+    if managed and not os.path.isdir(root):
+        raise DoclogError("root %s is not a readable directory" % root)
     db = open_db(a)
     actor = actor_name(a)
     prior = db.execute("SELECT COUNT(*) FROM scans").fetchone()[0]
-    if prior == 0 and not a.baseline:
+    if rules["auto_baseline"] and not a.baseline:
+        # First scan, or resuming a first scan that was interrupted.
+        done = db.execute("SELECT COUNT(*) FROM scans WHERE finished IS NOT NULL").fetchone()[0]
+        a.baseline = done == 0
+    elif prior == 0 and not a.baseline:
         raise DoclogError("no scan has been recorded yet: run 'doclog scan --baseline' first (imports everything that already exists)")
-    note = a.note or BASELINE_NOTE
+    note = a.note or ("Baseline import of existing " + tilde(root) if managed else BASELINE_NOTE)
     t0 = time.time()
     scan_id = None
     if not a.dry_run:
@@ -1165,8 +1472,11 @@ def cmd_scan(a):
         scan_id = db.execute("INSERT INTO scans(started,root,baseline,actor,note) VALUES (?,?,?,?,?)",
                              (t0, root, 1 if a.baseline else 0, actor, note if a.baseline else "")).lastrowid
     rec = Recorder(db, root, actor, scan_id, a.baseline, note, a.dry_run, xattrs=not a.no_xattrs)
+    rec.batch = rules["batch_size"]
+    nested = [c["root"] for c in catalogues() if rel_of(os.path.realpath(root), os.path.realpath(c["root"]))] if managed else []
     try:
-        Walker(rec, root, progress=sys.stderr.isatty() or a.progress, dbfile=db_path(a)).run()
+        Walker(rec, root, progress=sys.stderr.isatty() or a.progress, dbfile=db_path(a), rules=rules,
+               nested=nested, follow_root=managed).run()
         total_seen = sum(rec.stats[k] for k in ("files", "dirs", "symlinks", "other", "repos", "worktrees"))
         active_before = db.execute("SELECT COUNT(*) FROM entries WHERE status='active'").fetchone()[0]
         removed_info = "ok"
@@ -1187,8 +1497,9 @@ def cmd_scan(a):
                 if not a.dry_run:
                     db.execute("UPDATE entries SET status='removed', removed_at=? WHERE id=?", (now(), r["id"]))
                     add_event(db, actor, "removed", r["id"], r["path"], None, scan_id)
+                    rec.maybe_commit()
         zinfo = None
-        if not a.no_zfs and not a.dry_run:
+        if not a.no_zfs and rules["zfs"] and not a.dry_run:
             try:
                 zinfo = refresh_zfs(db, rec.datasets)
             except DoclogError as e:
@@ -1212,6 +1523,9 @@ def cmd_scan(a):
                 pass
         raise
     out = {"scan_id": scan_id, "root": root, "stats": stats, "new_sample": rec.new_sample[:50], "removed_sample": rec.removed_sample[:50]}
+    if collect:
+        db.close()
+        return out
     if a.json:
         emit_json(out)
         return
@@ -1469,10 +1783,10 @@ def cmd_events(a):
 
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--db", help="database file (default $DOCLOG_DB or <root>/.doclog/doclog.db)")
-    common.add_argument("--root", help="tree to catalogue (default $DOCLOG_ROOT or ~/Documents)")
+    common.add_argument("--db", help="database file (default $DOCLOG_DB or the root's catalogue; see 'doclog roots')")
+    common.add_argument("--root", help="tree to catalogue (default $DOCLOG_ROOT or the primary root; see 'doclog roots')")
     common.add_argument("--actor", help="who is running doclog, for the audit log (default $DOCLOG_ACTOR or $USER)")
-    ap = argparse.ArgumentParser(prog="doclog", description="Catalogue of who/what/why/where/when for everything under ~/Documents.")
+    ap = argparse.ArgumentParser(prog="doclog", description="Catalogue of who/what/why/where/when for the files in your folders.")
     ap.add_argument("--version", action="version", version="doclog " + VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -1494,7 +1808,8 @@ def build_parser():
     sp = sub.add_parser("scan", parents=[common], help="walk the tree and record what is new/removed")
     sp.add_argument("--baseline", action="store_true", help="first import of everything that already exists")
     sp.add_argument("--dry-run", action="store_true", help="walk and report, write nothing")
-    sp.add_argument("--note", help="note stored on baseline entries (default: %r)" % BASELINE_NOTE)
+    sp.add_argument("--all", action="store_true", help="scan every configured root")
+    sp.add_argument("--note", help="note stored on baseline entries")
     sp.add_argument("--no-xattrs", action="store_true")
     sp.add_argument("--no-zfs", action="store_true", help="skip refreshing ZFS dataset/snapshot tables")
     sp.add_argument("--progress", action="store_true")
@@ -1537,6 +1852,10 @@ def build_parser():
     sp.add_argument("--limit", type=int, default=30)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_events)
+
+    sp = sub.add_parser("roots", help="show the configured roots and their databases")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_roots)
     return ap
 
 

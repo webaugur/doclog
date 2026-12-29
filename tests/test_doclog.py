@@ -5,6 +5,14 @@ import json, os, shutil, subprocess, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DOCLOG = os.path.join(os.path.dirname(HERE), "bin", "doclog")
+# Keep the developer's own config and environment out of the tests.
+for _k in [k for k in os.environ if k.startswith("DOCLOG_")]:
+    del os.environ[_k]
+_ISO = tempfile.mkdtemp(prefix="doclog-iso-")
+os.environ.update(HOME=_ISO, XDG_CONFIG_HOME=_ISO + "/.config", XDG_DATA_HOME=_ISO + "/.local/share",
+                  XDG_CACHE_HOME=_ISO + "/.cache", DOCLOG_SYSTEM_CONFIG=_ISO + "/none.toml")
+import atexit; atexit.register(shutil.rmtree, _ISO, True)
+
 GITENV = dict(os.environ, GIT_AUTHOR_NAME="Test Author", GIT_AUTHOR_EMAIL="t@example.com",
               GIT_COMMITTER_NAME="Test Author", GIT_COMMITTER_EMAIL="t@example.com")
 
