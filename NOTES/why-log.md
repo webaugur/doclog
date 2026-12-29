@@ -31,3 +31,17 @@ commands are symlinks into the original checkout.
 Kept the 1.0 rules for detected legacy catalogues and for ad-hoc --db/--root use, so existing scripts
 and the original tests behave as before. Legacy databases get no new meta keys. New catalogues skip
 hidden files by default, ahead of #95.
+
+## 2026-12-29 - privacy hardening and background indexing (Indiana, webaugur/ammonite#95, #96)
+A default-on indexer must not collect secrets, so new catalogues skip credential-like names and honor
+.doclogignore. 1.0-style catalogues keep their rules; only git's ownership check and the refusal to
+read FIFOs apply everywhere. All 161 repos in the one existing catalogue are owned by its user.
+Commit details for new catalogues come through an empty git directory using alternates, which keeps
+every repository's config out of git.
+Forgetting blanks event contents instead of deleting events, so event ids keep rising. The summary
+event makes the sidecar rebuild. Scans prune only unannotated excluded entries.
+inotify was chosen because it works unprivileged on any folder. It is capped at a quarter of the
+user's watch limit. The resident watcher is a separate unit because a timer-driven oneshot cannot
+stay running. The timer fires hourly and the command applies the 6 h interval, so a baseline skipped
+on battery is retried soon. Live detection is in code so config can override it.
+Legacy catalogues are left out of background indexing until the planned migration opts them in.

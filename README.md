@@ -20,6 +20,7 @@ $XDG_CONFIG_HOME/doclog/config.toml, /etc/doclog/doclog.toml, built-in defaults.
     # data_dir = "~/.local/share/doclog"
     # actor = "alice"
     # who = "alice"
+    # enabled = true                   # false stops scans, background indexing and desktop search
 
     [scan]
     exclude = ["*.iso", "Private/*"]   # globs; with a slash they match the path from the root
@@ -29,6 +30,22 @@ $XDG_CONFIG_HOME/doclog/config.toml, /etc/doclog/doclog.toml, built-in defaults.
     zfs = true                         # refresh ZFS tables when ZFS is present
     auto_baseline = true
     batch_size = 2000                  # writes per transaction
+    privacy = true                     # skip credential-like names, profiles and caches
+    xattrs = ["user.xdg.tags"]         # the only extended attributes stored
+    max_entries = 2000000
+
+    [index]
+    enabled = true                     # background indexing
+    watch = true                       # live updates through inotify
+    interval = 21600                   # seconds between full scans of a root
+    debounce = 5                       # quiet seconds before applying changes
+    max_delay = 60
+    max_watches = 20000                # also capped at a quarter of fs.inotify.max_user_watches
+    on_battery = true                  # allow later full scans on battery
+    baseline_on_battery = false
+    live = false                       # index in a Live session
+    legacy = false                     # include 1.0-style catalogues
+    respect_gnome = true               # stay off when GNOME Settings disables this search
 
 A root table takes path, db, rules ("default" or "legacy") and its own scan table.
 
@@ -38,9 +55,37 @@ in place, with the 1.0 rules: hidden files are indexed and the first scan needs 
 that already holds .doclog/doclog.db is treated the same way. An explicit --db or --root (or the
 matching variable) that names none of the configured catalogues also behaves as 1.0 did, including
 the <root>/.doclog/doclog.db location. Commands, flags, exit codes, JSON keys and the schema are
-unchanged. To pin such a setup:
+unchanged. The privacy rules, limits and background indexing below do not apply to these catalogues.
+The only shared changes are that git keeps its ownership check and that FIFOs and devices are never
+read. To pin such a setup:
 
     roots = [{ path = "~/Documents", db = "~/Documents/.doclog/doclog.db", rules = "legacy" }]
+
+## Privacy
+These rules apply to new catalogues.
+* Databases and the search index are 0600 in 0700 folders. Everything runs as the user.
+* Skipped: hidden files, SSH and GnuPG folders, password stores, keyrings, browser and app profiles,
+  version-control internals, caches, .env files, keys, certificates and similarly named files.
+  A folder containing a .doclogignore file is skipped with everything in it.
+* Only allowlisted user.* extended attributes are stored. Download URLs are not on the default list.
+* Git remotes lose user names, passwords and query strings. Repositories owned by others are listed
+  without details. Commit details are read through an empty repository of doclog's own, so a
+  repository's config is never loaded.
+* Symlinks are recorded but never followed. Sockets, FIFOs and devices are skipped, and so are
+  bind-mount loops and paths deeper than 128 folders.
+* A later scan deletes entries that have become excluded. Entries you annotated stay until you run
+  doclog forget --excluded. Forgetting also blanks their history and rebuilds the search index.
+* Limits: 16384 characters per field, 1024 characters and 32 terms per search, 10000 results,
+  256 KiB of config.
+
+## Background indexing
+systemd/ holds the user units doclog-index.service, doclog-index.timer and doclog-watch.service, all
+at low CPU and IO priority. They expect /usr/bin/doclog.
+* doclog index scans each root that is due and refreshes the search index. The first scan is a baseline.
+* doclog watch sleeps on inotify and updates only the folders that changed. inotify needs no
+  privileges, unlike the filesystem-wide marks of fanotify. When watches run out, or inotify is
+  missing, the timer covers what is left.
+* Neither runs for root or system users. doclog makes no network connections.
 
 ## What it records per entry
 * who / what / why / where(origin) / when_added, each tagged manual vs inferred (who_src etc.)
@@ -57,6 +102,9 @@ unchanged. To pin such a setup:
 ## Commands
     doclog roots [--json]                         configured roots and their databases
     doclog scan [--all] [--dry-run] [--json]      walk the primary root (or all roots); the first scan of a new catalogue is a baseline
+    doclog index [--force]                        background scan of due roots plus search index refresh
+    doclog watch                                  keep catalogues current from inotify events
+    doclog forget <path> | --excluded [--dry-run] permanently delete entries and their history
     doclog scan --baseline                        force a baseline import (required once for 1.0-style catalogues)
     doclog add <path> --who Pictor --what "..." --why "..." --where <url|source> [--when 2026-12-01] [--notes ...]
     doclog annotate <path|id> --who ... --what ... --why ... [--where ...] [--notes ... | --add-note ...]
@@ -89,7 +137,8 @@ to the root. Repos are picked up by scan; describe them with doclog annotate.
 * "when_added" defaults to the birth time, which changes when files are copied. Use --date-field mtime then.
 * Baseline who/what are guesses; "unannotated" means nobody confirmed them.
 * Scans never follow symlinks below the root. Run big scans under: nice -n19 ionice -c3.
-* Nothing schedules scans yet. Excluding files that were already indexed leaves their entries in place.
+* Forgetting a path that is not excluded lasts only until the next scan.
+* In 1.0-style catalogues, files excluded after indexing keep their entries unless doclog forget --force is used.
 
 ## License
 Copyright (C) 2026 David Norris.
