@@ -23,3 +23,11 @@ David: "I would like to keep the database file under Documents with the data." M
 * A scan that sees nothing never marks everything removed; a vanished path is only marked removed if it really is gone.
 * Baseline writes one summary event instead of one per file; every later change is an individual event.
 * No timer/cron installed yet (offered to David as optional).
+
+## 2026-12-29 - published and generalized (Indiana, webaugur/ammonite#93, #94)
+David chose a public webaugur/doclog so doclog can become Ammonite's search. Licensed GPL-3.0-or-later
+to match Ammonite's components. Development happens in a separate clone (doclog-dev) because the live
+commands are symlinks into the original checkout.
+Kept the 1.0 rules for detected legacy catalogues and for ad-hoc --db/--root use, so existing scripts
+and the original tests behave as before. Legacy databases get no new meta keys. New catalogues skip
+hidden files by default, ahead of #95.

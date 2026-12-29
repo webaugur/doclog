@@ -1,12 +1,46 @@
-# doclog - who / what / why / where / when for ~/Documents
+# doclog - who / what / why / where / when for your files
 
-A local command-line catalogue of every file and folder under ~/Documents on Tower5810, usable by David
-and by any bot. Pure Python 3 stdlib + SQLite (WAL, FTS5). No daemon, no dependencies.
+A local command-line catalogue of the files and folders in your user folders, usable by people and by
+bots, with a GNOME Shell search provider in search-provider/. Pure Python 3 stdlib + SQLite (WAL, FTS5).
 
-* Source: ~/Documents/Grok_Automation/doclog/bin/doclog   (symlinked as ~/.local/bin/doclog)
-* Database: ~/Documents/.doclog/doclog.db   (kept with the data, as David asked on Dec 11, 2026; override with DOCLOG_DB or --db).
-  doclog scan never records .doclog or the active database file and its -wal/-shm/-journal sidecars, so the database does not log itself.
-* Why-log: NOTES/why-log.md      Tests: python3 tests/test_doclog.py
+    python3 -W ignore -m unittest discover -s tests     # tests, temp directories only
+
+## Roots and databases
+By default doclog catalogues the XDG Documents folder plus whichever of Desktop, Downloads, Music,
+Pictures and Videos exist. Each root has its own database in $XDG_DATA_HOME/doclog/, so paths stay
+relative to their root and entry ids stay stable. Plain commands use the primary (first) root.
+--root picks another, and an absolute path given to add, annotate or show picks its own root.
+
+## Configuration
+Precedence: command-line flags, DOCLOG_DB / DOCLOG_ROOT / DOCLOG_ACTOR / DOCLOG_WHO,
+$XDG_CONFIG_HOME/doclog/config.toml, /etc/doclog/doclog.toml, built-in defaults.
+
+    roots = ["~/Documents", { path = "~/Archive", rules = "legacy" }]  # replaces the defaults
+    extra_roots = ["~/Projects"]                                       # added to them
+    # data_dir = "~/.local/share/doclog"
+    # actor = "alice"
+    # who = "alice"
+
+    [scan]
+    exclude = ["*.iso", "Private/*"]   # globs; with a slash they match the path from the root
+    collapse = ["Cache*"]              # extra folders recorded as one entry
+    hidden = false                     # index dot files
+    mounts = "zfs"                     # zfs (cross into ZFS only), none, all
+    zfs = true                         # refresh ZFS tables when ZFS is present
+    auto_baseline = true
+    batch_size = 2000                  # writes per transaction
+
+A root table takes path, db, rules ("default" or "legacy") and its own scan table.
+
+## Compatibility with doclog 1.0
+If ~/Documents/.doclog/doclog.db exists and no roots are configured, doclog uses only that catalogue,
+in place, with the 1.0 rules: hidden files are indexed and the first scan needs --baseline. Any root
+that already holds .doclog/doclog.db is treated the same way. An explicit --db or --root (or the
+matching variable) that names none of the configured catalogues also behaves as 1.0 did, including
+the <root>/.doclog/doclog.db location. Commands, flags, exit codes, JSON keys and the schema are
+unchanged. To pin such a setup:
+
+    roots = [{ path = "~/Documents", db = "~/Documents/.doclog/doclog.db", rules = "legacy" }]
 
 ## What it records per entry
 * who / what / why / where(origin) / when_added, each tagged manual vs inferred (who_src etc.)
@@ -21,8 +55,9 @@ and by any bot. Pure Python 3 stdlib + SQLite (WAL, FTS5). No daemon, no depende
   reappeared / annotated entry; a baseline import writes a single summary event, not one per file.
 
 ## Commands
-    doclog scan --baseline [--dry-run] [--json]   first import of everything that exists (note: "Baseline import of existing ~/Documents")
-    doclog scan [--dry-run] [--json]              later: record new items, mark vanished ones removed, refresh ZFS info
+    doclog roots [--json]                         configured roots and their databases
+    doclog scan [--all] [--dry-run] [--json]      walk the primary root (or all roots); the first scan of a new catalogue is a baseline
+    doclog scan --baseline                        force a baseline import (required once for 1.0-style catalogues)
     doclog add <path> --who Pictor --what "..." --why "..." --where <url|source> [--when 2026-12-01] [--notes ...]
     doclog annotate <path|id> --who ... --what ... --why ... [--where ...] [--notes ... | --add-note ...]
     doclog search <words...> [filters]            case-insensitive substring match over path/who/what/why/origin/notes/git text
@@ -38,25 +73,23 @@ Every read command takes --json for bots. Exit codes: 0 ok, 2 usage/data error, 
 
 ## Examples
     doclog list --recent 20 --unannotated                  # what showed up lately that nobody explained
-    doclog search ferrite --kind repo                      # where is that repo
+    doclog search myrepo --kind repo                      # where is that repo
     doclog list --kind file --min-size 1G --sort size      # biggest files
-    doclog list --date-field birthtime --since 2026-12-06 --until 2026-12-06 --under Library
-    doclog show Grok_Automation/doclog --json
-    doclog add ~/Documents/Books/foo.pdf --who Shelly --what "RF handbook" --why "antenna research" --where https://...
-    doclog annotate 123 --why "for the Ferrite codeplug work"
+    doclog list --date-field birthtime --since 2026-12-06 --until 2026-12-06 --under Books
+    doclog show Books --json
+    doclog add ~/Documents/Books/foo.pdf --who alice --what "RF handbook" --why "antenna research" --where https://...
+    doclog annotate 123 --why "for the antenna project"
 
 ## For bots
-Whenever you create a file or folder directly under ~/Documents that is not inside a git repo, run
-doclog add <path> --who <your name> --what ... --why ... [--where ...]. Set DOCLOG_ACTOR=<your name> (audit log)
-and optionally DOCLOG_WHO. Paths may be absolute or relative to ~/Documents. Use "doclog scan" to catch anything missed.
-New repos are picked up by scan automatically; annotate them with doclog annotate.
+After creating a file or folder, run doclog add <path> --who <name> --what ... --why ... [--where ...].
+Set DOCLOG_ACTOR=<name> for the audit log and optionally DOCLOG_WHO. Paths may be absolute or relative
+to the root. Repos are picked up by scan; describe them with doclog annotate.
 
 ## Caveats
-* "when_added" = ZFS birthtime. Items copied by the Dec 6, 2026 ZFS Documents move or restored from ~/Archived on Dec 8
-  got new birthtimes then; their mtime is usually the better "real" date. Search with --date-field mtime.
-* Baseline who/what are guesses (repo author, file type); "unannotated" means nobody confirmed them.
-* Scans never follow symlinks and never cross onto non-ZFS mounts. Always run big scans under: nice -n19 ionice -c3.
-* No timer is installed; run doclog scan by hand (or add a systemd user timer later).
+* "when_added" defaults to the birth time, which changes when files are copied. Use --date-field mtime then.
+* Baseline who/what are guesses; "unannotated" means nobody confirmed them.
+* Scans never follow symlinks below the root. Run big scans under: nice -n19 ionice -c3.
+* Nothing schedules scans yet. Excluding files that were already indexed leaves their entries in place.
 
 ## License
 Copyright (C) 2026 David Norris.
