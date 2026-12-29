@@ -88,7 +88,7 @@ def incremental(srcs, verbose):
             src.close()
             continue
         # A baseline writes one summary event, so there is nothing to replay.
-        if src.execute("SELECT 1 FROM events WHERE id>? AND id<=? AND action='baseline'", (last, top)).fetchone():
+        if src.execute("SELECT 1 FROM events WHERE id>? AND id<=? AND action IN ('baseline','forgotten')", (last, top)).fetchone():
             db.close()
             return False
         ids = [r[0] for r in src.execute("SELECT DISTINCT entry_id FROM events WHERE id>? AND id<=? AND entry_id IS NOT NULL", (last, top))]
@@ -118,8 +118,9 @@ def main():
     ap.add_argument("--full", action="store_true", help="force a full rebuild")
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args()
-    os.makedirs(D.CACHE, mode=0o700, exist_ok=True)
     os.umask(0o077)
+    os.makedirs(D.CACHE, mode=0o700, exist_ok=True)
+    D.private_cache()
     lock = open(os.path.join(D.CACHE, "lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     srcs = D.sources()

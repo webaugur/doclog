@@ -35,6 +35,34 @@ def sources():
     return [(c["root"], os.path.abspath(c["db"])) for c in cats if os.path.isfile(c["db"])]
 
 
+def private_cache():
+    """Keep the cache folder 0700 and its files 0600, also when an older version made them."""
+    import stat
+    s = os.lstat(CACHE)
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.geteuid():
+        sys.exit("doclog: %s is not a directory owned by this user" % CACHE)
+    if s.st_mode & 0o777 != 0o700:
+        os.chmod(CACHE, 0o700)
+    for name in ("lock", "fts.db", "fts.db-journal"):
+        p = os.path.join(CACHE, name)
+        try:
+            s = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(s.st_mode):
+            sys.exit("doclog: %s is not a regular file" % p)
+        if s.st_mode & 0o777 != 0o600:
+            os.chmod(p, 0o600)
+
+
+def enabled():
+    """The config's off switch. A broken config hides results rather than guessing."""
+    try:
+        return load_doclog().indexing_enabled()
+    except Exception:
+        return False
+
+
 def tilde(p):
     return "~" + p[len(HOME):] if p == HOME or p.startswith(HOME + "/") else p
 
@@ -85,8 +113,8 @@ def fts_row(r, slot=0):
 
 def query_tokens(terms):
     toks = []
-    for t in terms:
-        toks += [x.lower() for x in TOKEN_RE.findall(t)]
+    for t in terms[:32]:
+        toks += [x.lower()[:128] for x in TOKEN_RE.findall(t[:1024])]
     if len(toks) > 1:
         toks = [t for t in toks if len(t) > 1] or toks
     toks = toks[:8]

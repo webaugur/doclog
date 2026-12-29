@@ -21,6 +21,7 @@ XML = """<node><interface name="org.gnome.Shell.SearchProvider2">
 </interface></node>"""
 
 S = D.Searcher()
+ON = D.enabled()
 last_activity = GLib.get_monotonic_time()
 icon_cache = {}
 
@@ -107,7 +108,9 @@ def on_call(conn, sender, path, iface, method, params, inv):
     last_activity = GLib.get_monotonic_time()
     try:
         a = params.unpack()
-        if method == "GetInitialResultSet":
+        if not ON and method in ("GetInitialResultSet", "GetSubsearchResultSet"):
+            inv.return_value(GLib.Variant("(as)", ([],)))
+        elif method == "GetInitialResultSet":
             inv.return_value(GLib.Variant("(as)", (S.search(a[0]),)))
         elif method == "GetSubsearchResultSet":
             inv.return_value(GLib.Variant("(as)", (S.search(a[1]),)))

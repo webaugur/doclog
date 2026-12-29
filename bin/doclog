@@ -210,12 +210,22 @@ def parse_when(s):
     return d.timestamp()
 
 
-def read_text(p, limit=65536):
+def read_text(p, limit=65536, follow=True):
+    """Read at most limit characters from a regular file. Never blocks on a FIFO or reads a device."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | (0 if follow else os.O_NOFOLLOW)
     try:
-        with open(p, "r", errors="replace") as f:
+        fd = os.open(p, flags)
+    except (OSError, ValueError):
+        return None
+    try:
+        if not st.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with open(fd, "r", errors="replace", closefd=False) as f:
             return f.read(limit)
     except OSError:
         return None
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------- statx
@@ -303,11 +313,17 @@ def group_name(gid):
     return _group_cache[gid]
 
 
-def read_xattrs(path):
-    try:
-        names = os.listxattr(path, follow_symlinks=False)
-    except OSError:
-        return ""
+def read_xattrs(path, allow=None):
+    """allow=None keeps every attribute (doclog 1.0); otherwise only the named ones are read."""
+    if allow is not None:
+        if not allow:
+            return ""
+        names = allow
+    else:
+        try:
+            names = os.listxattr(path, follow_symlinks=False)
+        except OSError:
+            return ""
     if not names:
         return ""
     out = {}
@@ -316,6 +332,8 @@ def read_xattrs(path):
             v = os.getxattr(path, n, follow_symlinks=False)
         except OSError:
             continue
+        if allow is not None and "url" in n.lower():
+            v = strip_credentials(v.decode("utf-8", "replace")).encode()
         try:
             out[n] = v.decode("utf-8") if len(v) <= 4096 else "base64:" + base64.b64encode(v[:4096]).decode()
         except UnicodeDecodeError:
@@ -340,12 +358,12 @@ def load_mountinfo():
 
 
 # ---------------------------------------------------------------- git (no heavy descent)
-def _git_resolve(common, gitdir, ref):
+def _git_resolve(common, gitdir, ref, follow=True):
     for base in (common, gitdir):
-        t = read_text(os.path.join(base, ref), 200)
+        t = read_text(os.path.join(base, ref), 200, follow)
         if t and re.match(r"^[0-9a-f]{40,64}", t.strip()):
             return t.strip()[:64]
-    t = read_text(os.path.join(common, "packed-refs"), 8 << 20)
+    t = read_text(os.path.join(common, "packed-refs"), 8 << 20, follow)
     if t:
         for ln in t.splitlines():
             if ln.endswith(" " + ref):
@@ -406,11 +424,14 @@ def git_light(p):
 
 
 def git_commit_info(p):
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    # git's own ownership check stays in force, and repo config may not run hooks, monitors or gpg.
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
     try:
-        r = subprocess.run(["git", "-c", "safe.directory=*", "-C", p, "log", "-1",
+        r = subprocess.run(["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                            "-c", "log.showSignature=false", "-c", "protocol.allow=never", "-C", p, "log", "-1",
                             "--format=%an%x1f%ae%x1f%aI%x1f%s%x1f%H"],
-                           capture_output=True, text=True, timeout=20, env=env)
+                           capture_output=True, text=True, errors="replace", timeout=20, env=env,
+                           stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return {}
     if r.returncode != 0 or not r.stdout.strip():
@@ -477,21 +498,247 @@ def infer_fields(rel, kind, ext, info, link_target, xattrs_json, collapsed):
     return out
 
 
+# ---------------------------------------------------------------- privacy (default rules)
+IGNORE_MARKER = ".doclogignore"
+MAX_CONFIG_BYTES = 256 * 1024
+MAX_FIELD = 16 * 1024       # characters in one who/what/why/where/notes value
+MAX_QUERY = 1024            # characters in a search
+MAX_TERMS = 32
+MAX_RESULTS = 10000
+MAX_GIT_FIELD = 512
+MAX_DEPTH = 128
+MAX_GLOBS = 500
+
+PRIVATE_NAMES = {
+    # keys and credential stores
+    ".ssh", ".gnupg", ".pki", ".password-store", ".aws", ".azure", ".kube", ".docker", ".oci",
+    ".gcloud", ".vault-token", ".netrc", "_netrc", ".authinfo", ".authinfo.gpg", ".pgpass", ".my.cnf",
+    ".git-credentials", ".gitconfig", ".npmrc", ".pypirc", ".yarnrc", ".yarnrc.yml", ".boto", ".s3cfg",
+    ".htpasswd", "htpasswd", ".envrc", ".terraformrc", ".sops.yaml", ".bitcoin", ".electrum", ".monero",
+    "keyrings", "keyring", "kwalletd", "private-keys-v1.d", "openpgp-revocs.d", "gcloud", "password-store",
+    "wallet.dat", "keystore", "secring.gpg", "trustdb.gpg",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk", "authorized_keys",
+    # browser, mail and app profiles
+    ".mozilla", ".thunderbird", ".config", ".local", ".var", ".wine", ".electrum-ltc",
+    "google-chrome", "google-chrome-beta", "google-chrome-unstable", "chromium", "bravesoftware",
+    "microsoft-edge", "vivaldi", "logins.json", "key3.db", "key4.db", "cert9.db", "login data",
+    "cookies.sqlite", "cookies.binarycookies", "web data",
+    # version control internals, caches, history
+    ".git", ".hg", ".svn", ".bzr", ".cache", ".thumbnails", ".ccache", ".npm", ".cargo", ".m2",
+    "caches", "cachestorage", "code cache", "gpucache", "cacheddata",
+    ".bash_history", ".zsh_history", ".python_history", ".mysql_history", ".psql_history",
+    ".sqlite_history", ".lesshst", ".viminfo", ".xauthority", ".iceauthority",
+    IGNORE_MARKER,
+}
+PRIVATE_GLOBS = [
+    ".env", ".env.*", "*.env", ".envrc.*", "env.local", "*.tfstate", "*.tfstate.*", "*.tfvars",
+    "*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.pkcs12", "*.jks", "*.keystore", "*.ppk", "*.kdb",
+    "*.kdbx", "*.keyx", "*.keychain", "*.keychain-db", "*.keyring", "*.kwl", "*.1pux", "*.1pif",
+    "*.agilekeychain", "*.opvault", "*.psafe3", "*.ovpn", "*.gpg", "*.pgp", "*.age", "*.kbx",
+    "*.wallet", "*.secret", "*.secrets", "*.token",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "*_rsa", "*_ed25519",
+    "credentials", "credentials.*", "*-credentials.json", "*_credentials.json", "client_secret*.json",
+    "service-account*.json", "service_account*.json", "secrets", "secrets.*", "secret.*",
+    "token.json", "tokens.json", "token.txt", "tokens.txt", "*.tokens",
+    "password", "passwords", "password.*", "passwords.*", "*password*.csv", "*passwords*.txt",
+    "*recovery-codes*", "*recovery_codes*", "*backup-codes*", "*backup_codes*", "*seed-phrase*",
+    "*seed_phrase*", "*private-key*", "*private_key*", "*privatekey*",
+    "*.default-release", "*.default-esr",
+]
+# Files that mark a folder as a browser profile or a cache, whatever it is called.
+PRIVATE_MARKERS = ("logins.json", "key4.db", "Login Data", "CACHEDIR.TAG", "secring.gpg", "private-keys-v1.d")
+DEFAULT_XATTRS = ["user.xdg.tags", "user.xdg.comment", "user.dublincore.title", "user.dublincore.subject"]
+_PRIVATE_RE = re.compile("|".join("(?:%s)" % fnmatch.translate(g) for g in PRIVATE_GLOBS))
+
+
+def private_name(name):
+    n = name.lower()
+    return n in PRIVATE_NAMES or _PRIVATE_RE.match(n) is not None
+
+
+def private_dir(path):
+    """True for a folder the user opted out of, or one that looks like a profile, key store or cache."""
+    return os.path.lexists(os.path.join(path, IGNORE_MARKER)) or any(
+        os.path.lexists(os.path.join(path, m)) for m in PRIVATE_MARKERS)
+
+
+def strip_credentials(url):
+    """Remove user info, query and fragment from a URL. scp-style git@host:path keeps its user."""
+    url = url.strip().strip('"')
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)([^?#]*)", url)
+    if m:
+        scheme, auth, path = m.groups()
+        if "@" in auth:
+            user, host = auth.rsplit("@", 1)
+            keep = scheme.lower() in ("ssh", "git+ssh", "ssh+git") and user == "git"
+            auth = ("git@" if keep else "") + host
+        return "%s://%s%s" % (scheme, auth, path)
+    if "::" in url.split("/")[0]:
+        return ""  # remote helpers such as ext:: can carry anything
+    m = re.match(r"^([^/:@]+):[^/]*@([^/]+:.*)$", url)
+    if m:
+        return m.group(2)
+    return url
+
+
+def _owned_dir(p):
+    try:
+        s = os.lstat(p)
+    except (OSError, ValueError):
+        return False
+    return st.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid()
+
+
+def _clip(v):
+    return v[:MAX_GIT_FIELD] if isinstance(v, str) else v
+
+
+def git_light_safe(p):
+    """git_light for default rules. Returns (info, common dir or None)."""
+    g = os.path.join(p, ".git")
+    try:
+        s = os.lstat(g)
+    except OSError:
+        return None, None
+    info = {"vcs": "git", "kind": "repo"}
+    rd = lambda f, n: read_text(f, n, follow=False)
+    if not _owned_dir(p) or s.st_uid != os.geteuid():
+        info["note"] = "not owned by this user; details skipped"
+        return info, None
+    if st.S_ISDIR(s.st_mode):
+        gitdir = common = g
+    else:
+        m = re.match(r"gitdir:\s*([^\n\0]+)", (rd(g, 4096) or "").strip()) if st.S_ISREG(s.st_mode) else None
+        if not m:
+            info["note"] = "unreadable .git file"
+            return info, None
+        gitdir = os.path.normpath(os.path.join(p, m.group(1).strip()))
+        if not _owned_dir(gitdir) or not os.path.isfile(os.path.join(gitdir, "HEAD")):
+            info["note"] = "git directory unavailable; details skipped"
+            return info, None
+        common = gitdir
+        cd = (rd(os.path.join(gitdir, "commondir"), 1024) or "").strip()
+        if cd:
+            common = os.path.normpath(os.path.join(gitdir, cd))
+            if not _owned_dir(common) or not os.path.isdir(os.path.join(common, "objects")):
+                info["note"] = "git directory unavailable; details skipped"
+                return info, None
+            info["kind"] = "worktree"
+            info["main_repo"] = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+        info["gitdir"] = gitdir
+    head = (rd(os.path.join(gitdir, "HEAD"), 1024) or "").strip()
+    if head.startswith("ref:"):
+        ref = head[4:].strip()
+        if re.match(r"^refs/[^\0\n]+$", ref) and ".." not in ref.split("/") and os.path.normpath(ref) == ref:
+            info["branch"] = _clip(ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref)
+            h = _git_resolve(common, gitdir, ref, follow=False)
+            info["head"] = h if h and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", h) else None
+    elif re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        info["branch"] = "(detached)"
+        info["head"] = head
+    cfg = rd(os.path.join(common, "config"), 262144) or ""
+    remotes, sect = {}, None
+    for ln in cfg.splitlines():
+        ln = ln.strip()
+        m = re.match(r'^\[remote "([^"]+)"\]', ln)
+        if m:
+            sect = m.group(1)
+            continue
+        if ln.startswith("["):
+            sect = None
+            continue
+        m = re.match(r"^url\s*=\s*(.+)$", ln)
+        if m and sect and sect not in remotes:
+            remotes[sect] = _clip(strip_credentials(m.group(1)))
+    if remotes:
+        info["remote"] = remotes.get("origin") or next(iter(remotes.values()))
+    return info, common
+
+
+_iso_git = {}
+
+
+def _isolated_gitdir(sha256):
+    """An empty bare repository of our own, so no repository's config is ever loaded."""
+    d = _iso_git.get(sha256)
+    if d and os.path.isdir(d):
+        return d
+    import atexit, shutil, tempfile
+    d = tempfile.mkdtemp(prefix="doclog-git-")
+    atexit.register(shutil.rmtree, d, True)
+    os.mkdir(os.path.join(d, "objects"))
+    os.mkdir(os.path.join(d, "refs"))
+    cfg = "[core]\n\trepositoryformatversion = %d\n\tbare = true\n" % (1 if sha256 else 0)
+    if sha256:
+        cfg += "[extensions]\n\tobjectformat = sha256\n"
+    for name, text in (("HEAD", "ref: refs/heads/none\n"), ("config", cfg)):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+    _iso_git[sha256] = d
+    return d
+
+
+def git_commit_info_safe(common, head):
+    objects = os.path.join(common, "objects")
+    if not head or ":" in objects or objects.startswith('"') or not _owned_dir(objects):
+        return {}
+    try:
+        iso = _isolated_gitdir(len(head) == 64)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": iso, "LC_ALL": "C",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+               "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0",
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
+        r = subprocess.run(["git", "--no-pager", "-c", "protocol.allow=never", "--git-dir=" + iso, "log", "-1",
+                            "--no-mailmap", "--no-notes", "--format=%an%x1f%ae%x1f%aI%x1f%s%x1f%H", head, "--"],
+                           capture_output=True, text=True, errors="replace", timeout=10, env=env, cwd=iso,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    f = r.stdout.strip().split("\x1f")
+    if r.returncode != 0 or len(f) < 5:
+        return {}
+    return {"last_author": _clip(f[0]), "last_email": _clip(f[1]), "last_date": _clip(f[2]),
+            "last_subject": _clip(f[3]), "head": f[4]}
+
+
+def git_full_safe(p, stored_json=""):
+    info, common = git_light_safe(p)
+    if info is None:
+        return None
+    if common is None:
+        return info
+    try:
+        old = json.loads(stored_json) if stored_json else {}
+    except ValueError:
+        old = {}
+    if old.get("head") and info.get("head") == old.get("head") and old.get("last_subject") is not None:
+        for k in ("last_author", "last_email", "last_date", "last_subject"):
+            if k in old:
+                info[k] = _clip(old[k])
+    else:
+        info.update(git_commit_info_safe(common, info.get("head")))
+    if info.get("head"):
+        info["head_short"] = info["head"][:8]
+    return info
+
+
 # ---------------------------------------------------------------- database
 # ---------------------------------------------------------------- configuration and catalogues
 SYSTEM_CONFIG = "/etc/doclog/doclog.toml"
 XDG_DIRS = [("DOCUMENTS", "Documents"), ("DESKTOP", "Desktop"), ("DOWNLOAD", "Downloads"),
             ("MUSIC", "Music"), ("PICTURES", "Pictures"), ("VIDEOS", "Videos")]
-TOP_KEYS = {"roots": list, "extra_roots": list, "data_dir": str, "actor": str, "who": str, "scan": dict}
+TOP_KEYS = {"roots": list, "extra_roots": list, "data_dir": str, "actor": str, "who": str, "scan": dict, "enabled": bool}
 SCAN_KEYS = {"exclude": list, "collapse": list, "hidden": bool, "mounts": str, "zfs": bool,
-             "auto_baseline": bool, "batch_size": int}
+             "auto_baseline": bool, "batch_size": int,
+             "privacy": bool, "xattrs": list, "max_entries": int}
 ROOT_KEYS = {"path": str, "db": str, "rules": str, "scan": dict}
 # "legacy" reproduces doclog 1.0. "default" is for new catalogues.
 RULES = {
     "legacy": {"exclude": [], "collapse": [], "hidden": True, "mounts": "zfs", "zfs": True,
                "auto_baseline": False, "batch_size": 2000},
     "default": {"exclude": [], "collapse": [], "hidden": False, "mounts": "zfs", "zfs": True,
-                "auto_baseline": True, "batch_size": 2000},
+                "auto_baseline": True, "batch_size": 2000,
+                 "privacy": True, "xattrs": DEFAULT_XATTRS, "max_entries": 2000000},
 }
 _CONFIG = None
 
@@ -525,10 +772,16 @@ def _check(table, spec, where):
             raise DoclogError("%s: unknown key %r" % (where, k))
         if not isinstance(v, spec[k]) or (spec[k] is int and isinstance(v, bool)):
             raise DoclogError("%s: %r has the wrong type" % (where, k))
-    for k in ("exclude", "collapse"):
+    for k in ("exclude", "collapse", "xattrs"):
         if k in table and spec is SCAN_KEYS and not all(isinstance(x, str) for x in table[k]):
             raise DoclogError("%s: %r must be a list of strings" % (where, k))
+        if k in table and spec is SCAN_KEYS and (len(table[k]) > MAX_GLOBS or any(len(x) > 1024 for x in table[k])):
+            raise DoclogError("%s: %r is too long" % (where, k))
     if spec is SCAN_KEYS:
+        if any(not x.startswith("user.") for x in table.get("xattrs", [])):
+            raise DoclogError("%s: xattrs may only name user.* attributes" % where)
+        if table.get("max_entries", 1) < 1:
+            raise DoclogError("%s: max_entries must be positive" % where)
         if table.get("mounts", "zfs") not in ("zfs", "none", "all"):
             raise DoclogError("%s: mounts must be zfs, none or all" % where)
         if table.get("batch_size", 1) < 1:
@@ -537,12 +790,17 @@ def _check(table, spec, where):
 
 def read_config_file(path):
     try:
-        with open(path, "rb") as f:
-            raw = f.read()
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with open(fd, "rb") as f:
+            if not st.S_ISREG(os.fstat(fd).st_mode):
+                raise DoclogError("%s is not a regular file" % path)
+            raw = f.read(MAX_CONFIG_BYTES + 1)
     except FileNotFoundError:
         return {}
     except OSError as e:
         raise DoclogError("cannot read %s: %s" % (path, e))
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise DoclogError("%s is larger than %d bytes" % (path, MAX_CONFIG_BYTES))
     try:
         import tomllib
     except ImportError:
@@ -579,6 +837,10 @@ def load_config():
         cfg["scan"] = scan
         _CONFIG = cfg
     return _CONFIG
+
+
+def indexing_enabled():
+    return load_config().get("enabled", True)
 
 
 def xdg_user_dirs():
@@ -618,6 +880,9 @@ def make_catalogue(root, db, rules, scan=None):
     s = dict(RULES[rules])
     s.update(load_config().get("scan", {}))
     s.update(scan or {})
+    if rules == "legacy":
+        for k in ("privacy", "xattrs", "max_entries"):
+            s.pop(k, None)
     return {"root": root, "db": db, "rules": rules, "scan": s}
 
 
@@ -728,8 +993,8 @@ def open_db(a):
     d = os.path.dirname(os.path.abspath(p))
     managed = c["rules"] != "legacy"
     os.makedirs(d, mode=0o700 if managed else 0o777, exist_ok=True)
-    if managed and not os.path.exists(p):
-        os.close(os.open(p, os.O_CREAT | os.O_WRONLY, 0o600))
+    if managed:
+        private_storage(os.path.abspath(p), d)
     db = sqlite3.connect(p, timeout=5.0, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=5000")
@@ -745,6 +1010,33 @@ def open_db(a):
             db.close()
             raise DoclogError("%s belongs to %s, not %s" % (p, stored, c["root"]))
     return db
+
+
+def _tighten(path, mode, want_dir):
+    try:
+        s = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not (st.S_ISDIR(s.st_mode) if want_dir else st.S_ISREG(s.st_mode)):
+        raise DoclogError("%s is not a regular %s" % (path, "directory" if want_dir else "file"))
+    if s.st_uid != os.geteuid():
+        raise DoclogError("%s belongs to another user" % path)
+    if s.st_mode & 0o7777 != mode:
+        os.chmod(path, mode)
+
+
+def private_storage(p, d):
+    """Keep a managed catalogue 0600, and doclog's own folder 0700."""
+    if d == os.path.abspath(data_dir()) or os.path.basename(d) == ".doclog":
+        _tighten(d, 0o700, True)
+    try:
+        os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+    except FileExistsError:
+        pass
+    except OSError as e:
+        raise DoclogError("cannot create %s: %s" % (p, e))
+    for suf in DB_SIDECAR_SUFFIXES:
+        _tighten(p + suf, 0o600, False)
 
 
 def add_event(db, actor, action, entry_id, path, detail=None, scan_id=None):
@@ -837,6 +1129,19 @@ class Recorder:
         self.seen = set() if dry else None
         self.batch = 2000
         self.batch_t = time.monotonic()
+        self.safe = None       # scan rules when the catalogue uses default rules
+        self.refresh = False   # rebuild unchanged entries after the privacy rules changed
+        self.id_floor = 0
+
+    def use(self, cat):
+        if cat["rules"] != "legacy":
+            self.safe = cat["scan"]
+            row = self.db.execute("SELECT v FROM meta WHERE k='id_floor'").fetchone()
+            self.id_floor = int(row[0]) if row else 0
+        return self
+
+    def git(self, p, stored=""):
+        return git_full_safe(p, stored) if self.safe is not None else git_full(p, stored)
 
     def dataset_for(self, dev):
         m = self.mounts.get(dev)
@@ -866,7 +1171,14 @@ class Recorder:
                 link = os.readlink(abspath)
             except OSError:
                 pass
-        xa = read_xattrs(abspath) if self.xattrs else ""
+        if self.safe is None:
+            xa = read_xattrs(abspath) if self.xattrs else ""
+        else:
+            xa = read_xattrs(abspath, self.safe["xattrs"]) if self.xattrs and kind != "symlink" else ""
+            if link and self.safe["privacy"]:
+                target = os.path.normpath(os.path.join(os.path.dirname(abspath), link))
+                if any(private_name(x) for x in target.split("/")):
+                    link = ""
         inf = infer_fields(rel, kind, ext, info, link, xa, collapsed)
         mode = s["mode"]
         d = {
@@ -901,6 +1213,9 @@ class Recorder:
                 self.new_sample.append(rel)
             if self.dry:
                 return None
+            if self.id_floor:
+                top = self.db.execute("SELECT COALESCE(MAX(id),0) FROM entries").fetchone()[0]
+                row["id"] = max(top, self.id_floor) + 1
             cols = list(row.keys())
             cur = self.db.execute("INSERT INTO entries(%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
                                   [row[c] for c in cols])
@@ -918,6 +1233,8 @@ class Recorder:
             if existing[src] != "manual" and inf[f] and inf[f] != existing[f]:
                 upd[f] = inf[f]
                 upd[src] = "inferred"
+            elif self.safe is not None and existing[src] == "inferred" and not inf[f]:
+                upd[f] = upd[src] = ""
         for k in ("git_json", "git_text"):
             if upd[k] == existing[k]:
                 del upd[k]
@@ -970,12 +1287,12 @@ class Recorder:
             self.seen.add(rel)
         info = None
         if has_vcs:
-            info = git_full(abspath, existing["git_json"] if existing else "")
+            info = self.git(abspath, existing["git_json"] if existing else "")
             if info:
                 kind = info["kind"]
             else:
                 has_vcs = False
-        if (existing and existing["status"] == "active" and existing["kind"] == kind
+        if (existing and not self.refresh and existing["status"] == "active" and existing["kind"] == kind
                 and (not info or json.dumps(info, sort_keys=True) == existing["git_json"])
                 and existing["collapsed"] == collapsed and existing["ctime"] == s["ctime"]
                 and existing["mtime"] == s["mtime"] and existing["size_bytes"] == s["size"]
@@ -987,6 +1304,71 @@ class Recorder:
         d, inf = self.build(abspath, rel, s, kind, collapsed, info)
         self.count(d)
         self.write(d, inf, existing)
+
+
+def glob_excluded(rules, name, rel):
+    for g in rules["exclude"]:
+        g = g.rstrip("/")
+        if fnmatch.fnmatchcase(rel if "/" in g else name, g.lstrip("/")):
+            return True
+    return False
+
+
+def name_excluded(rules, name, rel):
+    return ((not rules["hidden"] and name.startswith("."))
+            or (rules.get("privacy", False) and private_name(name))
+            or (bool(rules["exclude"]) and glob_excluded(rules, name, rel)))
+
+
+def dir_excluded(rules, path):
+    if rules.get("privacy", False):
+        return private_dir(path)
+    return "privacy" in rules and os.path.lexists(os.path.join(path, IGNORE_MARKER))
+
+
+def root_refusal(root, rules):
+    """Why a default-rules root must not be indexed, or None."""
+    real = os.path.realpath(root)
+    if real == "/" or real.split("/")[1] in ("proc", "sys", "dev"):
+        return "refusing to index %s" % root
+    if rules.get("privacy", False):
+        h = home_dir()
+        for form in (root, real):
+            inner = form[len(h) + 1:] if form.startswith(h + "/") else os.path.basename(form)
+            if any(private_name(x) for x in inner.split("/") if x):
+                return "refusing to index private folder %s" % root
+    return None
+
+
+class PathPolicy:
+    """Decides whether a stored path is excluded by the current rules."""
+
+    def __init__(self, root, rules):
+        self.root, self.rules, self.cache = root, rules, {}
+
+    def _dir(self, rel):
+        if rel not in self.cache:
+            ap = os.path.join(self.root, rel) if rel else self.root
+            self.cache[rel] = dir_excluded(self.rules, ap)
+        return self.cache[rel]
+
+    def excluded(self, rel, is_dir=False):
+        if self._dir(""):
+            return True
+        parts = rel.split("/")
+        cur = ""
+        for i, name in enumerate(parts):
+            cur = cur + "/" + name if cur else name
+            if name_excluded(self.rules, name, cur):
+                return True
+            if (i < len(parts) - 1 or is_dir) and self._dir(cur):
+                return True
+        return False
+
+
+def rules_fingerprint(rules):
+    import hashlib
+    return "1:" + hashlib.sha256(json.dumps([rules["privacy"], sorted(rules["xattrs"])]).encode()).hexdigest()[:16]
 
 
 def scan_exclusions(dbfile, root):
@@ -1013,6 +1395,8 @@ class Walker:
         for n in nested:
             self.excl.add(os.path.normpath(n))
             self.excl.add(os.path.realpath(n))
+        self.visited = {}      # default rules: rel -> absolute path of every folder walked
+        self.truncated = False
 
     def excluded(self, name, rel):
         for g in self.rules["exclude"]:
@@ -1025,7 +1409,136 @@ class Walker:
         mode = self.rules["mounts"]
         return mode == "all" or (mode == "zfs" and bool(m) and m[0] == "zfs")
 
+    def skip(self):
+        self.rec.stats["skipped_excluded"] = self.rec.stats.get("skipped_excluded", 0) + 1
+
+    def descends(self, apath, name, s):
+        """Whether a full walk enters this folder (default rules)."""
+        if classify_name(name, True) == "noisy" or any(fnmatch.fnmatchcase(name, g) for g in self.rules["collapse"]):
+            return False
+        if any(os.path.lexists(os.path.join(apath, m)) for m in VCS_MARKERS):
+            return False
+        return s["dev"] == self.rec.root_dev or self.crosses(self.rec.mounts.get(s["dev"]))
+
+    def reachable(self, rel):
+        """True if a full walk would list the folder rel without passing through a symlink."""
+        cur = ""
+        for name in rel.split("/") if rel else []:
+            cur = cur + "/" + name if cur else name
+            ap = os.path.join(self.root, cur)
+            s = statx(ap)
+            if (s is None or not st.S_ISDIR(s["mode"]) or os.path.normpath(ap) in self.excl
+                    or name_excluded(self.rules, name, cur) or dir_excluded(self.rules, ap)
+                    or not self.descends(ap, name, s)):
+                return False
+        return True
+
+    def run_safe(self, start="", shallow=False):
+        """Walk for default rules. shallow lists only start's children, entering new folders fully."""
+        rec, root, rules = self.rec, self.root, self.rules
+        real = os.path.realpath(root)
+        rs = statx(real)
+        if rs is None or not st.S_ISDIR(rs["mode"]):
+            raise DoclogError("root %s is not a readable directory" % root)
+        rec.root_dev = rs["dev"]
+        rec.dataset_for(rs["dev"])
+        if dir_excluded(rules, root):
+            self.skip()
+            return
+        if start and not self.reachable(start):
+            return
+        seen = {(rs["dev"], rs["ino"])} if not start else set()
+        stack = [(os.path.join(root, start) if start else root, start, None)]
+        limit = rules["max_entries"]
+        while stack:
+            dpath, drel, ino = stack.pop()
+            try:
+                fd = os.open(dpath if drel else real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    if ino is not None and os.fstat(fd).st_ino != ino:
+                        continue  # replaced while walking
+                    with os.scandir(fd) as it:
+                        items = [(de.name, de.is_symlink(), de.is_dir(follow_symlinks=False)) for de in it]
+                finally:
+                    os.close(fd)
+            except OSError as e:
+                rec.stats["errors"] += 1
+                print("doclog: cannot read %s: %s" % (dpath, e), file=sys.stderr)
+                continue
+            self.visited[drel] = dpath
+            dreal = os.path.join(real, drel) if drel else real
+            for name, is_link, is_dir in items:
+                apath = os.path.join(dpath, name)
+                if os.path.normpath(apath) in self.excl or os.path.join(dreal, name) in self.excl:
+                    continue
+                try:
+                    name.encode("utf-8")
+                except UnicodeEncodeError:
+                    self.skip()
+                    continue
+                cls = classify_name(name, is_dir)
+                if cls == "junk":
+                    rec.stats["skipped_junk"] += 1
+                    continue
+                rel = (drel + "/" + name) if drel else name
+                if name_excluded(rules, name, rel) or (is_dir and dir_excluded(rules, apath)):
+                    self.skip()
+                    continue
+                if self.n >= limit:
+                    self.truncated = True
+                    print("doclog: stopped at max_entries=%d in %s" % (limit, root), file=sys.stderr)
+                    return
+                s = statx(apath)
+                if s is None:
+                    rec.stats["errors"] += 1
+                    continue
+                mode = s["mode"]
+                if not (st.S_ISREG(mode) or st.S_ISDIR(mode) or st.S_ISLNK(mode)):
+                    self.skip()  # sockets, FIFOs and devices
+                    continue
+                self.n += 1
+                if self.progress and self.n % 50000 == 0:
+                    print("doclog: ... %d entries" % self.n, file=sys.stderr)
+                if st.S_ISLNK(mode):
+                    rec.process(apath, rel, s, "symlink")
+                    continue
+                if st.S_ISREG(mode):
+                    rec.process(apath, rel, s, "file")
+                    continue
+                if not cls and any(fnmatch.fnmatchcase(name, g) for g in rules["collapse"]):
+                    cls = "noisy"
+                if cls == "noisy":
+                    rec.process(apath, rel, s, "dir", collapsed="noisy:" + name)
+                    continue
+                marker = next((m for m in VCS_MARKERS if os.path.lexists(os.path.join(apath, m))), None)
+                if marker == ".git":
+                    rec.process(apath, rel, s, "dir", has_vcs=True)
+                    continue
+                if marker:
+                    rec.process(apath, rel, s, "dir", collapsed="vcs:" + marker)
+                    continue
+                if s["dev"] != rec.root_dev:
+                    m = rec.mounts.get(s["dev"])
+                    if not self.crosses(m):
+                        rec.process(apath, rel, s, "dir", collapsed="mount:%s" % (m[0] if m else "?"))
+                        continue
+                key = (s["dev"], s["ino"])
+                if key in seen or rel.count("/") >= MAX_DEPTH:
+                    self.skip()  # bind-mount loop or absurd depth
+                    continue
+                seen.add(key)
+                enter = True
+                if shallow and drel == start:
+                    old = rec.db.execute("SELECT kind,collapsed,status,inode FROM entries WHERE path=?", (rel,)).fetchone()
+                    enter = not (old and old["kind"] == "dir" and not old["collapsed"]
+                                 and old["status"] == "active" and old["inode"] == s["ino"])
+                rec.process(apath, rel, s, "dir")
+                if enter:
+                    stack.append((apath, rel, s["ino"]))
+
     def run(self):
+        if "privacy" in self.rules:
+            return self.run_safe()
         rec, root = self.rec, self.root
         rs = statx(os.path.realpath(root) if self.follow_root else root)
         if rs is None or not st.S_ISDIR(rs["mode"]):
@@ -1308,18 +1821,49 @@ def add_filter_args(sp, status_default=None):
 
 
 # ---------------------------------------------------------------- commands
+def check_inputs(a):
+    """Size limits for default-rules catalogues."""
+    if resolve_catalogue(a)["rules"] == "legacy":
+        return
+    for f in ("who", "what", "why", "where", "notes", "add_note", "note", "when", "actor"):
+        v = getattr(a, f, None)
+        if v and len(v) > MAX_FIELD:
+            raise DoclogError("--%s is longer than %d characters" % (f.replace("_", "-"), MAX_FIELD))
+    for f in ("DOCLOG_WHO", "DOCLOG_ACTOR"):
+        if len(os.environ.get(f, "")) > MAX_FIELD:
+            raise DoclogError("%s is longer than %d characters" % (f, MAX_FIELD))
+    for f in ("limit", "recent"):
+        v = getattr(a, f, None)
+        if v is not None and not 0 <= v <= MAX_RESULTS:
+            raise DoclogError("--%s must be between 0 and %d" % (f, MAX_RESULTS))
+
+
 def cmd_add(a):
     root = root_path(a)
+    check_inputs(a)
+    cat = resolve_catalogue(a)
     db = open_db(a)
     rel = resolve_rel(a, root, a.path, must_exist=True)
     if not rel:
         raise DoclogError("%s does not exist under %s" % (a.path, root))
     ap = os.path.join(root, rel)
+    if cat["rules"] != "legacy":
+        why = root_refusal(root, cat["scan"])
+        if why:
+            raise DoclogError(why)
+        par = os.path.dirname(rel)
+        if os.path.realpath(os.path.join(root, par)) != os.path.normpath(os.path.join(os.path.realpath(root), par)):
+            raise DoclogError("%s is reached through a symlink" % rel)
     s = statx(ap)
     if s is None:
         raise DoclogError("cannot stat %s" % ap)
     mode = s["mode"]
     kind = "symlink" if st.S_ISLNK(mode) else "dir" if st.S_ISDIR(mode) else "file" if st.S_ISREG(mode) else "other"
+    if cat["rules"] != "legacy":
+        if kind == "other":
+            raise DoclogError("%s is a special file" % rel)
+        if PathPolicy(root, cat["scan"]).excluded(rel, kind == "dir"):
+            raise DoclogError("%s is excluded by the scan rules" % rel)
     name = os.path.basename(rel)
     collapsed = ""
     has_vcs = False
@@ -1329,9 +1873,9 @@ def cmd_add(a):
         elif classify_name(name, True) == "noisy":
             collapsed = "noisy:" + name
     actor = actor_name(a)
-    rec = Recorder(db, root, actor, xattrs=True)
+    rec = Recorder(db, root, actor, xattrs=True).use(cat)
     existing = db.execute("SELECT * FROM entries WHERE path=?", (rel,)).fetchone()
-    info = git_full(ap, existing["git_json"] if existing else "") if has_vcs else None
+    info = rec.git(ap, existing["git_json"] if existing else "") if has_vcs else None
     if info:
         kind = info["kind"]
     d, inf = rec.build(ap, rel, s, kind, collapsed, info)
@@ -1376,6 +1920,7 @@ def cmd_add(a):
 
 def cmd_annotate(a):
     root = root_path(a)
+    check_inputs(a)
     db = open_db(a)
     row = find_entry(db, a, root, a.target)
     if not row:
@@ -1395,6 +1940,8 @@ def cmd_annotate(a):
         vals.append(nv)
     if a.add_note:
         nv = (row["notes"] + "\n" if row["notes"] else "") + a.add_note
+        if len(nv) > MAX_FIELD and resolve_catalogue(a)["rules"] != "legacy":
+            raise DoclogError("notes would be longer than %d characters" % MAX_FIELD)
         diff["notes"] = [row["notes"], nv]
         sets.append("notes=?")
         vals.append(nv)
@@ -1421,6 +1968,8 @@ def cmd_annotate(a):
 
 
 def cmd_scan(a):
+    if not indexing_enabled():
+        raise DoclogError("indexing is turned off (enabled = false in the doclog config)")
     if not getattr(a, "all", False):
         return scan_one(a)
     if a.db or a.root or os.environ.get("DOCLOG_DB") or os.environ.get("DOCLOG_ROOT"):
@@ -1455,6 +2004,11 @@ def scan_one(a, collect=False):
     root = root_path(a)
     if managed and not os.path.isdir(root):
         raise DoclogError("root %s is not a readable directory" % root)
+    if managed:
+        check_inputs(a)
+        why = root_refusal(root, rules)
+        if why:
+            raise DoclogError(why)
     db = open_db(a)
     actor = actor_name(a)
     prior = db.execute("SELECT COUNT(*) FROM scans").fetchone()[0]
@@ -1473,14 +2027,29 @@ def scan_one(a, collect=False):
                              (t0, root, 1 if a.baseline else 0, actor, note if a.baseline else "")).lastrowid
     rec = Recorder(db, root, actor, scan_id, a.baseline, note, a.dry_run, xattrs=not a.no_xattrs)
     rec.batch = rules["batch_size"]
-    nested = [c["root"] for c in catalogues() if rel_of(os.path.realpath(root), os.path.realpath(c["root"]))] if managed else []
+    nested = nested_roots(root) if managed else []
+    forgotten = 0
     try:
-        Walker(rec, root, progress=sys.stderr.isatty() or a.progress, dbfile=db_path(a), rules=rules,
-               nested=nested, follow_root=managed).run()
+        if managed:
+            rec.use(cat)
+            fp = rules_fingerprint(rules)
+            old = db.execute("SELECT v FROM meta WHERE k='privacy'").fetchone()
+            rec.refresh = (old[0] if old else None) != fp and prior > 0
+            # Entries excluded since they were indexed go away. Annotated ones wait for 'doclog forget'.
+            gone = excluded_entries(db, root, rules, keep_annotated=True)
+            forgotten = len(gone)
+            if gone and not a.dry_run:
+                forget_entries(db, actor, gone, managed=True, scan_id=scan_id)
+                rec.use(cat)
+        walker = Walker(rec, root, progress=sys.stderr.isatty() or a.progress, dbfile=db_path(a), rules=rules,
+                        nested=nested, follow_root=managed)
+        walker.run()
         total_seen = sum(rec.stats[k] for k in ("files", "dirs", "symlinks", "other", "repos", "worktrees"))
         active_before = db.execute("SELECT COUNT(*) FROM entries WHERE status='active'").fetchone()[0]
         removed_info = "ok"
-        if total_seen == 0 and active_before > 0:
+        if walker.truncated:
+            removed_info = "skipped (max_entries reached)"
+        elif total_seen == 0 and active_before > 0:
             removed_info = "skipped (scan saw nothing - refusing to mark everything removed)"
         else:
             if a.dry_run:
@@ -1509,6 +2078,12 @@ def scan_one(a, collect=False):
         stats.update({"bytes_logical": rec.bytes_logical, "bytes_on_disk": rec.bytes_disk,
                       "seconds": round(dur, 2), "removal_check": removed_info, "zfs": zinfo,
                       "datasets": sorted(rec.datasets), "baseline": bool(a.baseline), "dry_run": bool(a.dry_run)})
+        if managed:
+            stats["forgotten"] = forgotten
+            if not a.dry_run and not walker.truncated:
+                db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('privacy',?)", (fp,))
+                if rec.refresh:
+                    add_event(db, actor, "forgotten", None, "", {"refreshed": True}, scan_id)
         if not a.dry_run:
             if a.baseline:
                 add_event(db, actor, "baseline", None, "", {"note": note, "new": rec.stats["new"], "root": root}, scan_id)
@@ -1522,6 +2097,8 @@ def scan_one(a, collect=False):
             except sqlite3.Error:
                 pass
         raise
+    if managed and not a.dry_run and (forgotten or rec.refresh):
+        scrub(db)
     out = {"scan_id": scan_id, "root": root, "stats": stats, "new_sample": rec.new_sample[:50], "removed_sample": rec.removed_sample[:50]}
     if collect:
         db.close()
@@ -1534,6 +2111,8 @@ def scan_one(a, collect=False):
     print("  files %d | dirs %d | git repos %d | worktrees %d | symlinks %d | other %d" % (s["files"], s["dirs"], s["repos"], s["worktrees"], s["symlinks"], s["other"]))
     print("  collapsed noisy dirs %d | mounts %d | junk files skipped %d | errors %d" % (s["collapsed_noisy"], s["collapsed_mounts"], s["skipped_junk"], s["errors"]))
     print("  new %d | changed %d | unchanged %d | reappeared %d | removed %d" % (s["new"], s["changed"], s["unchanged"], s["reappeared"], s["removed"]))
+    if forgotten:
+        print("  forgotten (now excluded) %d" % forgotten)
     print("  data: %s logical, %s on disk" % (hs(rec.bytes_logical), hs(rec.bytes_disk)))
     if zinfo:
         print("  zfs: %s" % json.dumps(zinfo))
@@ -1544,6 +2123,125 @@ def scan_one(a, collect=False):
             print("  - " + pth)
 
 
+def nested_roots(root):
+    real = os.path.realpath(root)
+    return [c["root"] for c in catalogues() if rel_of(real, os.path.realpath(c["root"]))]
+
+
+def excluded_entries(db, root, rules, keep_annotated=False, under=None):
+    pol = PathPolicy(root, rules)
+    sql = "SELECT id,path,kind,annotated_at FROM entries"
+    args = ()
+    if under:
+        sql += " WHERE path=? OR (path>=? AND path<?)"
+        args = (under, under + "/", under + "0")  # '0' follows '/'
+    return [(r["id"], r["path"]) for r in db.execute(sql, args)
+            if not (keep_annotated and r["annotated_at"] is not None)
+            and pol.excluded(r["path"], r["kind"] in ("dir", "repo", "worktree"))]
+
+
+def forget_entries(db, actor, gone, managed=True, scan_id=None):
+    """Delete entries, their FTS rows and the content of their events. Runs inside a transaction."""
+    db.execute("PRAGMA secure_delete=ON")
+    top = db.execute("SELECT COALESCE(MAX(id),0) FROM entries").fetchone()[0]
+    trig = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='events_no_update'").fetchone()
+    if trig:
+        db.execute("DROP TRIGGER events_no_update")
+    db.executemany("UPDATE events SET path='', detail_json='' WHERE entry_id=?", [(i,) for i, _ in gone])
+    if trig:
+        db.execute(trig[0])
+    db.executemany("DELETE FROM entries WHERE id=?", [(i,) for i, _ in gone])
+    if managed:
+        row = db.execute("SELECT v FROM meta WHERE k='id_floor'").fetchone()
+        db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('id_floor',?)", (str(max(top, int(row[0]) if row else 0)),))
+    # One summary event without paths; the search sidecar rebuilds when it sees it.
+    add_event(db, actor, "forgotten", None, "", {"count": len(gone)}, scan_id)
+
+
+def scrub(db):
+    """Drop deleted terms from the FTS index and empty the WAL."""
+    try:
+        db.execute("INSERT INTO entries_fts(entries_fts) VALUES('optimize')")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    except sqlite3.OperationalError as e:
+        print("doclog: could not compact the index: %s" % e, file=sys.stderr)
+
+
+def reindex_tool():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (os.environ.get("DOCLOG_LIB"), os.path.join(here, "..", "search-provider"), here,
+              "/usr/lib/ammonite-doclog"):
+        if d and os.path.isfile(os.path.join(d, "doclog-search-reindex")):
+            return os.path.normpath(os.path.join(d, "doclog-search-reindex"))
+    return None
+
+
+def refresh_sidecar(only_if_exists=False):
+    tool = reindex_tool()
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(home_dir(), ".cache"), "doclog-search", "fts.db")
+    if not tool or (only_if_exists and not os.path.exists(cache)):
+        return False
+    env = dict(os.environ, DOCLOG_BIN=os.path.realpath(__file__), PYTHONDONTWRITEBYTECODE="1")
+    try:
+        r = subprocess.run([sys.executable, tool, "-q"], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        print("doclog: search index refresh failed: %s" % e, file=sys.stderr)
+        return False
+    if r.returncode:
+        print("doclog: search index refresh failed: %s" % r.stderr.strip()[-300:], file=sys.stderr)
+    return r.returncode == 0
+
+
+def cmd_forget(a):
+    if bool(a.path) == bool(a.excluded):
+        raise DoclogError("give either a path or --excluded")
+    cat = resolve_catalogue(a)
+    managed = cat["rules"] != "legacy"
+    root = cat["root"]
+    if not managed and not a.force and not a.dry_run:
+        raise DoclogError("this is a 1.0-style catalogue; pass --force to delete entries and their history")
+    if not os.path.isfile(cat["db"]):
+        raise DoclogError("no catalogue at %s" % cat["db"])
+    db = open_db(a)
+    db.execute("PRAGMA secure_delete=ON")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if a.excluded:
+            gone = excluded_entries(db, root, cat["scan"])
+        else:
+            rel = resolve_rel(a, root, a.path)
+            if not rel:
+                raise DoclogError("%s is not under %s" % (a.path, root))
+            gone = [(r[0], r[1]) for r in db.execute(
+                "SELECT id,path FROM entries WHERE path=? OR (path>=? AND path<?) ORDER BY path",
+                (rel, rel + "/", rel + "0"))]
+            if not gone:
+                raise DoclogError("no entry for %r" % a.path)
+        if gone and not a.dry_run:
+            forget_entries(db, actor_name(a), gone, managed)
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    if gone and not a.dry_run:
+        scrub(db)
+    db.close()
+    if gone and not a.dry_run:
+        refresh_sidecar(only_if_exists=True)
+    if a.json:
+        emit_json({"root": root, "dry_run": a.dry_run, "forgotten": len(gone),
+                   "paths": [p for _, p in gone] if a.dry_run else []})
+        return
+    print("%s %d entr%s in %s" % ("Would forget" if a.dry_run else "Forgot", len(gone), "y" if len(gone) == 1 else "ies", root))
+    if a.dry_run:
+        for _, p in gone[:50]:
+            print("  - " + p)
+    elif a.path and not PathPolicy(root, cat["scan"]).excluded(rel, True):
+        print("  The next scan will record it again unless you exclude it in the config or add a %s file." % IGNORE_MARKER)
+
+
 def fts_query(q):
     toks = shlex.split(q)
     if not toks:
@@ -1552,8 +2250,21 @@ def fts_query(q):
 
 
 def cmd_search(a):
-    db = open_db(a)
-    toks = fts_query(" ".join(a.query))
+    check_inputs(a)
+    managed = resolve_catalogue(a)["rules"] != "legacy"
+    if managed:
+        if len(" ".join(a.query)) > MAX_QUERY:
+            raise DoclogError("query is longer than %d characters" % MAX_QUERY)
+        try:
+            toks = fts_query(" ".join(a.query))
+        except ValueError as e:
+            raise DoclogError("bad query: %s" % e)
+        if len(toks) > MAX_TERMS:
+            raise DoclogError("query has more than %d terms" % MAX_TERMS)
+        db = open_db(a)
+    else:
+        db = open_db(a)
+        toks = fts_query(" ".join(a.query))
     w, p = build_filters(a)
     short = any(len(t) < 3 for t in toks)
     if short:
@@ -1578,6 +2289,7 @@ def cmd_search(a):
 
 
 def cmd_list(a):
+    check_inputs(a)
     db = open_db(a)
     w, p = build_filters(a)
     limit = a.recent if a.recent else a.limit
@@ -1771,6 +2483,7 @@ def cmd_export(a):
 
 
 def cmd_events(a):
+    check_inputs(a)
     db = open_db(a)
     rows = db.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (a.limit,)).fetchall()
     if a.json:
@@ -1852,6 +2565,14 @@ def build_parser():
     sp.add_argument("--limit", type=int, default=30)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_events)
+
+    sp = sub.add_parser("forget", parents=[common], help="permanently delete entries and their history from the catalogue")
+    sp.add_argument("path", nargs="?", help="file or folder to forget, with everything below it")
+    sp.add_argument("--excluded", action="store_true", help="forget every entry the scan rules now exclude")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--force", action="store_true", help="allow this on a 1.0-style catalogue")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_forget)
 
     sp = sub.add_parser("roots", help="show the configured roots and their databases")
     sp.add_argument("--json", action="store_true")
