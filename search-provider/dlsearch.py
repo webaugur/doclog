@@ -137,6 +137,7 @@ class Searcher:
         self.budget_files = budget_files_ms / 1000.0
         self.cache = {}
         self.roots = []
+        self.ver = None
 
     def _connect(self):
         try:
@@ -157,6 +158,13 @@ class Searcher:
             row = c.execute("SELECT v FROM meta WHERE k='sources'").fetchone()
             self.roots = [s[0] for s in json.loads(row[0])] if row else []
             self.cache.clear()
+            self.ver = c.execute("PRAGMA data_version").fetchone()[0]
+        else:
+            # In-place (incremental) updates change data_version (doclog#1).
+            ver = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if ver != self.ver:
+                self.ver = ver
+                self.cache.clear()
         return self.conn
 
     def search(self, terms, limit=12):
@@ -166,7 +174,7 @@ class Searcher:
         c = self._connect()
         if c is None:
             return []
-        key = tuple(toks)
+        key = (tuple(toks), limit)
         if key in self.cache:
             return self.cache[key]
         expr = match_expr(toks)
@@ -198,7 +206,7 @@ class Searcher:
         self.cache[key] = out
         return out
 
-    def rows(self, ids):
+    def rows(self, ids, full=False):
         c = self._connect()
         res = {}
         if c is None:
@@ -207,7 +215,7 @@ class Searcher:
             t = TABLES.get(i[:1])
             if not t or not i[1:].isdigit():
                 continue
-            r = c.execute("SELECT name, path, kind, who, why, descr FROM " + t + " WHERE rowid=?", (int(i[1:]),)).fetchone()
+            r = c.execute("SELECT name, path, kind, who, why, descr" + (", origin" if full else "") + " FROM " + t + " WHERE rowid=?", (int(i[1:]),)).fetchone()
             if r:
                 res[i] = r
         return res

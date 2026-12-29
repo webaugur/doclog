@@ -11,3 +11,4 @@ __pycache__/
 .doclog/
 *.log
 *.deb
+packaging/out/

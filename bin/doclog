@@ -7,7 +7,7 @@ See README.md next to this file (../README.md) for the full manual.
 import argparse, base64, csv, ctypes, datetime as dt, fnmatch, grp, json, os, pwd, re
 import shlex, sqlite3, stat as st, subprocess, sys, time
 
-VERSION = "1.1.0.dev0"
+VERSION = "1.1.0"
 DEFAULT_ROOT = os.path.expanduser("~/Documents")  # fallback for an ad-hoc --db with no roots
 DEFAULT_DB_REL = os.path.join(".doclog", "doclog.db")  # doclog 1.0 location, kept with the data
 DB_SIDECAR_SUFFIXES = ("", "-wal", "-shm", "-journal")
@@ -2781,6 +2781,37 @@ def fts_query(q):
     return toks
 
 
+def cmd_query(a):
+    tool = reindex_tool()
+    if not tool:
+        raise DoclogError("the search library is not installed")
+    if not a.query:
+        raise DoclogError("give a query")
+    import types
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, os.path.dirname(tool))
+    import dlapi
+    eng = dlapi.Engine(types.SimpleNamespace(**globals()), budget_ms=5000)
+    if eng.stale():
+        refresh_sidecar()
+    opts = {"limit": a.limit, "offset": a.offset, "who": a.who or ""}
+    if a.source:
+        opts["sources"] = a.source.split(",")
+    if a.type:
+        opts["types"] = a.type.split(",")
+    if a.under:
+        opts["under"] = os.path.abspath(os.path.expanduser(a.under))
+    try:
+        res = eng.query(" ".join(a.query), opts)
+    except ValueError as e:
+        raise DoclogError(str(e))
+    if a.json:
+        emit_json(res)
+        return
+    for r in res:
+        print("%s  %s" % (r["title"], r["path"] or r["description"]))
+
+
 def cmd_search(a):
     check_inputs(a)
     managed = resolve_catalogue(a)["rules"] != "legacy"
@@ -3065,6 +3096,17 @@ def build_parser():
     sp.add_argument("query", nargs="+", help="words are ANDed; quote phrases")
     add_filter_args(sp, "active")
     sp.set_defaults(fn=cmd_search)
+
+    sp = sub.add_parser("query", help="search every root and pluggable source, as the Search1 D-Bus API does")
+    sp.add_argument("query", nargs="*")
+    sp.add_argument("--limit", type=int, default=12)
+    sp.add_argument("--offset", type=int, default=0)
+    sp.add_argument("--source", help="comma-separated source names (doclog for files)")
+    sp.add_argument("--type", help="comma-separated result types")
+    sp.add_argument("--under", help="only files below this folder")
+    sp.add_argument("--who")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_query)
 
     sp = sub.add_parser("list", parents=[common], help="list entries")
     sp.add_argument("--recent", type=int, metavar="N", help="the N most recently added")

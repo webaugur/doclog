@@ -87,6 +87,23 @@ at low CPU and IO priority. They expect /usr/bin/doclog.
   missing, the timer covers what is left.
 * Neither runs for root or system users. doclog makes no network connections.
 
+## Search API
+Session bus name com.webaugur.Doclog, object /com/webaugur/Doclog, interface com.webaugur.Doclog.Search1:
+
+    Query(s query, a{sv} options) -> aa{sv}     # Search is an alias; options: limit, offset, sources, types, under, who
+    GetItem(s id) -> a{sv}                      # Get(as ids) -> aa{sv}
+    Activate(s id, a{sv} options) -> b
+    ListSources() -> aa{sv}
+    signal Changed(as sources); property Version (u) = 1
+
+Results have id, source, type, title, path, description, who, what, why, origin, icon and score (higher first).
+doclog query [--json] [--limit N] [--offset N] [--source S] [--type T] [--under DIR] [--who W] WORDS gives the same.
+Sources are TOML manifests in /usr/share/doclog/sources.d/ and $XDG_DATA_HOME/doclog/sources.d/ with name, data,
+format (default doclog-source), max_version, types, activate (allowed argv[0]) and placement (before-files or after-files).
+The data file is {"format", "version", "records": [{id, type, name, description, keywords, icon, activate}]}.
+packaging/build-deb.sh builds ammonite-doclog. Its search stays off for a user who still has the 1.0 provider
+(~/.local/share/dbus-1/services/org.local.DoclogSearchProvider.service), and ~/.local/bin/doclog keeps winning in PATH.
+
 ## What it records per entry
 * who / what / why / where(origin) / when_added, each tagged manual vs inferred (who_src etc.)
 * Filesystem metadata: inode, nlink, uid/owner, gid/group, mode (octal+symbolic), size_bytes (logical),

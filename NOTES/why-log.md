@@ -45,3 +45,5 @@ user's watch limit. The resident watcher is a separate unit because a timer-driv
 stay running. The timer fires hourly and the command applies the 6 h interval, so a baseline skipped
 on battery is retried soon. Live detection is in code so config can override it.
 Legacy catalogues are left out of background indexing until the planned migration opts them in.
+
+- 2026-12-29: Minimal Search1 API (both Query/GetItem and Search/Get names), sources, doclog#1 fix and ammonite-doclog 1.1.0-1 for a quick test build; Manage API deferred.
